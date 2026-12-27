@@ -1,0 +1,1456 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no,viewport-fit=cover">
+<title>the deep years</title>
+<style>
+  html,body{margin:0;padding:0;height:100%;background:#000;overflow:hidden;touch-action:none;
+    -webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent}
+  canvas{position:fixed;inset:0;display:block}
+  #gl{width:100vw;height:100vh}
+  #ov{width:100vw;height:100vh}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<canvas id="ov"></canvas>
+<script>
+'use strict';
+/* ============================================================
+   THE DEEP YEARS
+   One button. Hold to climb away from the hole; let go and you
+   fall. The deeper you sit, the faster the years run above.
+   Light: null geodesics of the Schwarzschild metric, u''=1.5u^2-u (rs=1).
+   Pod: exact radial gravity d2r/dtau2 = -1/(2r^2) plus a constant
+   proper-thrust engine. Both clocks come from the metric
+   normalization along the flown path; nothing bounces.
+   ============================================================ */
+
+// ---------------- tiny utils ----------------
+const clamp=(x,a,b)=>x<a?a:x>b?b:x;
+const smoothstep=(a,b,x)=>{const k=clamp((x-a)/(b-a),0,1);return k*k*(3-2*k);};
+const TAU=Math.PI*2;
+
+// ---------------- CONFIG ----------------
+const CFG={
+  camTilt: 1.02, camD: 16.0, camZ: 0, lookY: 0, yShift: 0, xShift: 0, fov: 0.62,
+  rimR: 6.97,
+  r0: 6.0,            // the station ring: home
+  rate: 1.5,          // pod proper-time units (rs/c) per real second
+  thrust0: 0.5,       // engine proper acceleration, round 1
+  thrustFade: 0.02,   // engine wear per round
+  air0: 70,           // air, pod-time units, round 1
+  airFade: 3,
+  airMin: 44,
+  yearTau: 6.0,       // station proper time that plays as one story-year
+  dieR: 1.045,        // the fall is called here, just above the horizon
+  clampT: 3.0,        // seconds docked before the clamp opens
+  podR: 0.15,
+};
+
+// ---------------- GL BACKGROUND ----------------
+const glc=document.getElementById('gl');
+const gl=glc.getContext('webgl2',{antialias:false,alpha:false,preserveDrawingBuffer:true})||glc.getContext('webgl',{antialias:false,alpha:false,preserveDrawingBuffer:true});
+const VERT=`attribute vec2 p;void main(){gl_Position=vec4(p,0.,1.);}`;
+const FRAG=`
+precision highp float;
+uniform vec2 res;
+uniform float time, tilt, camD, fov, steps, phiMax, dim, flash, oct, camZ, lookY, yShift;
+uniform vec2 shake;
+float hash(vec2 q){return fract(sin(dot(q,vec2(127.1,311.7)))*43758.5453);}
+float hashw(vec2 q,float N){q.y=mod(q.y,N);return hash(q);}
+float noisew(vec2 q,float N){
+  vec2 i=floor(q),f=fract(q);f=f*f*(3.-2.*f);
+  return mix(mix(hashw(i,N),hashw(i+vec2(1.,0.),N),f.x),
+             mix(hashw(i+vec2(0.,1.),N),hashw(i+vec2(1.,1.),N),f.x),f.y);
+}
+float noise(vec2 q){
+  vec2 i=floor(q),f=fract(q);f=f*f*(3.-2.*f);
+  return mix(mix(hash(i),hash(i+vec2(1,0)),f.x),mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),f.x),f.y);
+}
+vec3 discColor(vec3 p,float r,float th){
+  float T=pow(2.0/r,0.75);
+  float om=14.0*pow(r,-1.5);
+  float a1=th-om*time;
+  float n=noisew(vec2(r*7.0,a1*3.0239439),19.0)*0.6+noisew(vec2(r*16.0+9.,a1*7.0028175+3.),44.0)*0.4*oct;
+  n=0.45+0.55*n;
+  vec3 hot=vec3(1.25,1.10,0.86);
+  vec3 mid=vec3(1.05,0.72,0.34);
+  vec3 cool=vec3(0.55,0.16,0.05);
+  vec3 c=mix(cool,mid,smoothstep(0.05,0.45,T));
+  c=mix(c,hot,smoothstep(0.45,1.0,T));
+  float body=smoothstep(1.02,1.35,r)*(1.0-smoothstep(6.4,6.97,r));
+  float rim=smoothstep(6.66,6.90,r)*(1.0-smoothstep(6.90,7.14,r));
+  // dashed ring at r=3: the innermost steady orbit
+  float isco=smoothstep(0.05,0.02,abs(r-3.0))*(0.35+0.65*step(0.0,sin(th*18.0)));
+  // thin cold ring at r=1.5: below it not even light can circle
+  float phot=smoothstep(0.045,0.015,abs(r-1.5));
+  float bright=body*(0.30+1.15*T)*n+rim*1.9+isco*0.9;
+  c=mix(c,vec3(0.55,0.75,1.15),phot*0.8);
+  bright+=phot*1.1;
+  return c*bright;
+}
+void main(){
+  vec2 uv=(gl_FragCoord.xy*2.0-res)/res.y;
+  uv.y+=yShift;
+  uv+=shake;
+  vec3 ro=camD*vec3(0.0,-sin(tilt),cos(tilt))+vec3(0.,0.,camZ);
+  vec3 fw=normalize(vec3(0.,lookY,0.)-ro);
+  vec3 rt=normalize(cross(fw,vec3(0.,1.,0.)));
+  vec3 up2=cross(rt,fw);
+  vec3 d=normalize(fw+fov*(uv.x*rt+uv.y*up2));
+  vec3 e1=normalize(ro);
+  float de1=dot(d,e1);
+  vec3 e2=d-de1*e1;
+  float l2=length(e2);
+  if(l2<1e-6){gl_FragColor=vec4(0.,0.,0.,1.);return;}
+  e2/=l2;
+  float r0=length(ro);
+  float u=1.0/r0;
+  float up=-de1/(r0*l2);
+  float h=phiMax/steps;
+  vec3 col=vec3(0.0);
+  vec3 prevp=ro;
+  float prevr=r0, prevphi=0.0, prevup=up, prevu=u;
+  int hits=0;
+  for(int i=0;i<220;i++){
+    if(float(i)>=steps)break;
+    float uph=up+0.5*h*(1.5*u*u-u);
+    float uh=u+0.5*h*up;
+    float un=u+h*uph;
+    float upn=up+h*(1.5*uh*uh-uh);
+    float phi=float(i+1)*h;
+    if(un>1.0)break;
+    if(upn<0.0&&un<0.35/camD)break;
+    float r=1.0/un;
+    float cp=cos(phi),sp=sin(phi);
+    vec3 p=r*(cp*e1+sp*e2);
+    if(p.z*prevp.z<0.0&&hits<2){
+      float w=prevp.z/(prevp.z-p.z);
+      vec3 pc=mix(prevp,p,w);
+      float rc=length(pc.xy);
+      float phic=mix(prevphi,phi,w);
+      float upc=mix(prevup,upn,w);
+      if(rc>1.0&&rc<7.2){
+        float th=atan(pc.y,pc.x);
+        vec3 base=discColor(pc,rc,th);
+        float fr=1.0-1.0/rc;
+        float uc2=1.0/rc;
+        float kr=(-upc/(uc2*uc2))/sqrt(fr);
+        float kp=rc;
+        vec3 er=cos(phic)*e1+sin(phic)*e2;
+        vec3 ep=-sin(phic)*e1+cos(phic)*e2;
+        vec3 wdir=normalize(kr*er+kp*ep);
+        vec3 vv=normalize(cross(vec3(0.,0.,1.),vec3(pc.xy,0.)));
+        float beta2=min(0.5/(rc-1.0),0.95);
+        float gam=1.0/sqrt(1.0-beta2);
+        float cpsi=dot(wdir,vv);
+        float g=sqrt(fr)/(gam*(1.0+sqrt(beta2)*cpsi));
+        float I=min(g*g*g,6.0);
+        vec3 c=base*I;
+        float lum=base.r+base.g+base.b;
+        c=mix(c,vec3(0.45,0.62,1.0)*lum*0.42*I,clamp((g-1.0)*1.5,0.0,0.7));
+        c=mix(c,vec3(1.0,0.22,0.07)*lum*0.42*I,clamp(1.0/g-1.0,0.0,0.8));
+        col+=c*((hits==0)?1.0:0.55);
+        hits++;
+      }
+    }
+    prevp=p;prevr=r;prevphi=phi;prevup=upn;
+    u=un;up=upn;
+  }
+  col*=dim;
+  col+=flash*vec3(0.9,0.8,0.6)*0.15;
+  col=1.0-exp(-col*1.7);
+  col=pow(col,vec3(0.85));
+  gl_FragColor=vec4(col,1.0);
+}`;
+
+let GL={};
+function sh(t,s){const o=gl.createShader(t);gl.shaderSource(o,s);gl.compileShader(o);
+  if(!gl.getShaderParameter(o,gl.COMPILE_STATUS))console.error(gl.getShaderInfoLog(o));return o;}
+(function initGL(){
+  const pr=gl.createProgram();
+  gl.attachShader(pr,sh(gl.VERTEX_SHADER,VERT));
+  gl.attachShader(pr,sh(gl.FRAGMENT_SHADER,FRAG));
+  gl.linkProgram(pr);gl.useProgram(pr);
+  const buf=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,buf);
+  gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),gl.STATIC_DRAW);
+  const loc=gl.getAttribLocation(pr,'p');gl.enableVertexAttribArray(loc);
+  gl.vertexAttribPointer(loc,2,gl.FLOAT,false,0,0);
+  GL.pr=pr;
+  for(const n of ['res','time','tilt','camD','fov','steps','phiMax','dim','flash','oct','camZ','lookY','yShift','shake'])
+    GL[n]=gl.getUniformLocation(pr,n);
+})();
+
+let renderScale=0.62, stepCount=110, phiMax=9.5, noiseMix=1;
+function drawGL(){
+  const w=Math.max(2,Math.floor(viewW*renderScale)),h=Math.max(2,Math.floor(viewH*renderScale));
+  if(glc.width!==w||glc.height!==h){glc.width=w;glc.height=h;gl.viewport(0,0,w,h);}
+  gl.uniform2f(GL.res,w,h);
+  gl.uniform1f(GL.time,game.shaderT);
+  gl.uniform1f(GL.tilt,CFG.camTilt);
+  gl.uniform1f(GL.camD,CFG.camD);
+  gl.uniform1f(GL.fov,CFG.fov);
+  gl.uniform1f(GL.steps,stepCount);
+  gl.uniform1f(GL.phiMax,phiMax);
+  gl.uniform1f(GL.dim,game.dim);
+  gl.uniform1f(GL.oct,noiseMix);
+  gl.uniform1f(GL.camZ,CFG.camZ);
+  gl.uniform1f(GL.lookY,CFG.lookY);
+  gl.uniform1f(GL.yShift,CFG.yShift||0);
+  gl.uniform1f(GL.flash,game.flash);
+  gl.uniform2f(GL.shake,game.shakeX-CFG.xShift,game.shakeY);
+  gl.drawArrays(gl.TRIANGLES,0,3);
+}
+
+// ---------------- CPU LENS (forward projection through the metric) ----------------
+let CAM={};
+function buildCam(){
+  const i=CFG.camTilt,D=CFG.camD;
+  const ro=[0,-D*Math.sin(i),D*Math.cos(i)+CFG.camZ];
+  const rl=Math.hypot(...ro);
+  let fw=[0-ro[0],CFG.lookY-ro[1],0-ro[2]];
+  const fl=Math.hypot(...fw);fw=fw.map(v=>v/fl);
+  let rt=[-fw[2],0,fw[0]];
+  const tl=Math.hypot(...rt);rt=rt.map(v=>v/tl);
+  const up=[rt[1]*fw[2]-rt[2]*fw[1],rt[2]*fw[0]-rt[0]*fw[2],rt[0]*fw[1]-rt[1]*fw[0]];
+  CAM={ro,rl,fw,rt,up,D};
+  CAM.e1=ro.map(v=>v/rl);
+  let lo=0.05,hi=0.9;
+  for(let k=0;k<48;k++){const mid=(lo+hi)/2; if(shootPhi(mid).captured)hi=mid;else lo=mid;}
+  CAM.ucrit=hi;
+}
+buildCam();
+function shootPhi(up0){
+  const h=0.045;
+  let u=1/CAM.rl,up=up0;
+  for(let i=0;i<900;i++){
+    const uph=up+0.5*h*(1.5*u*u-u);
+    const uh=u+0.5*h*up;
+    const un=u+h*uph;
+    const upn=up+h*(1.5*uh*uh-uh);
+    if(un>1.0)return{captured:true};
+    if(upn<0&&un<0.35/CAM.D)return{captured:false};
+    u=un;up=upn;
+  }
+  return{captured:false};
+}
+function shootCrossings(up0,uT){
+  const h=0.06;
+  let u=1/CAM.rl,up=up0,phi=0;
+  const out=[];
+  for(let i=0;i<400&&phi<9.5;i++){
+    const uph=up+0.5*h*(1.5*u*u-u);
+    const uh=u+0.5*h*up;
+    const un=u+h*uph;
+    const upn=up+h*(1.5*uh*uh-uh);
+    phi+=h;
+    if(un>1.0)break;
+    if((u-uT)*(un-uT)<0){
+      out.push(phi-h+h*(uT-u)/(un-u));
+      if(out.length>=3)break;
+    }
+    if(upn<0&&un<0.35/CAM.D)break;
+    u=un;up=upn;
+  }
+  return out;
+}
+function nearestErr(up,uT,target){
+  const cr=shootCrossings(up,uT);
+  let be=null;
+  for(const c of cr){const e=c-target;if(be===null||Math.abs(e)<Math.abs(be))be=e;}
+  return be;
+}
+function solveUp(uT,target,cacheVal){
+  const cand=[];
+  if(cacheVal!=null)for(const k of[0.9,0.96,0.985,1,1.015,1.04,1.1])cand.push(cacheVal*k);
+  for(let i=1;i<=14;i++)cand.push(CAM.ucrit*i/15);
+  for(const k of[0.9,0.98,0.995,0.999,0.9999])cand.push(CAM.ucrit*k);
+  let bu=null,be=null;
+  for(const u of cand){const e=nearestErr(u,uT,target);if(e!==null&&(be===null||Math.abs(e)<Math.abs(be))){be=e;bu=u;}}
+  if(bu===null)return null;
+  let u2=bu,e2=be,u1=bu*0.99,e1=nearestErr(u1,uT,target);
+  if(e1===null){u1=u2;e1=e2;u2=bu*1.01;e2=nearestErr(u2,uT,target);}
+  for(let k=0;k<6;k++){
+    if(e2===null)return bu;
+    if(Math.abs(e2)<3e-3)return u2;
+    const un=u2-e2*(u2-u1)/((e2-e1)||1e-9);
+    if(!(un>0&&un<CAM.ucrit))return u2;
+    u1=u2;e1=e2;u2=un;e2=nearestErr(u2,uT,target);
+  }
+  return (e2!==null&&Math.abs(e2)<0.02)?u2:bu;
+}
+// project a disc-plane point (x,y) to screen. {p:primary, s:secondary image}
+function lensProject(x,y,W,H,cache){
+  const m=Math.hypot(x,y);
+  if(m<1e-6)return{p:[W/2,H/2],s:null};
+  const e1=CAM.e1;
+  const dot=(x*e1[0]+y*e1[1])/m;
+  const Theta=Math.acos(clamp(dot,-1,1));
+  let e2p=[x/m - dot*e1[0], y/m - dot*e1[1], 0 - dot*e1[2]];
+  const el=Math.hypot(...e2p);e2p=e2p.map(v=>v/el);
+  const uT=1/m;
+  const out={p:null,s:null};
+  for(const [target,sign,slot,key] of [[Theta,1,'p','upP'],[TAU-Theta,-1,'s','upS']]){
+    if(target>phiMax+0.4)continue;
+    let best=solveUp(uT,target,cache?cache[key]:null);
+    if(best===null)best=CAM.ucrit*0.9999;
+    if(cache)cache[key]=best;
+    const r0=CAM.rl;
+    let d=[-best*r0*e1[0]+sign*e2p[0],-best*r0*e1[1]+sign*e2p[1],-best*r0*e1[2]+sign*e2p[2]];
+    const dl=Math.hypot(...d);d=d.map(v=>v/dl);
+    const z=d[0]*CAM.fw[0]+d[1]*CAM.fw[1]+d[2]*CAM.fw[2];
+    if(z<0.05)continue;
+    const sx=(d[0]*CAM.rt[0]+d[1]*CAM.rt[1]+d[2]*CAM.rt[2])/z/CFG.fov;
+    const sy=(d[0]*CAM.up[0]+d[1]*CAM.up[1]+d[2]*CAM.up[2])/z/CFG.fov;
+    out[slot]=[W/2+sx*H/2+(CFG.xShift||0)*H/2,H/2-sy*H/2+(CFG.yShift||0)*H/2];
+  }
+  return out;
+}
+
+// ---------------- POD PHYSICS ----------------
+// radial only. gravity is the exact Schwarzschild radial term; the engine
+// is a constant proper-thrust rocket (see NOTES for the bend). both clocks
+// come from the metric normalization along the flown path:
+//   (dt/dtau)^2 = (u^2 + f) / f^2,   f = 1 - 1/r,   u = dr/dtau
+// the station sits at r0, so dT_station/dtau = sqrt(f0) * dt/dtau.
+function grav(r){return -0.5/(r*r);}
+function thrust(){return CFG.thrust0*(1-CFG.thrustFade*(game.round-1));}
+function airMax(){return Math.max(CFG.airMin,CFG.air0-CFG.airFade*(game.round-1));}
+// the fastest downward speed at r from which a full burn can still stop
+// above the horizon: u^2 < 2*integral_1^r (T - 1/(2r'^2)) dr'
+function umax2(r){
+  const T=thrust();
+  return Math.max(0,2*(T*(r-1)+0.5/r-0.5));
+}
+function stepPod(dTau){
+  const p=game.pod;
+  let remain=dTau,guard=0;
+  const T=thrust();
+  while(remain>1e-9&&guard++<4000){
+    const h=Math.min(0.02,remain);
+    const burn=(game.pressed&&game.air>0)?T:0;
+    const a=(r)=>grav(r)+burn;
+    const r0=p.r,u0=p.u;
+    const k1r=u0,            k1u=a(r0);
+    const k2r=u0+0.5*h*k1u,  k2u=a(r0+0.5*h*k1r);
+    const k3r=u0+0.5*h*k2u,  k3u=a(r0+0.5*h*k2r);
+    const k4r=u0+h*k3u,      k4u=a(r0+h*k3r);
+    p.r+=h/6*(k1r+2*k2r+2*k3r+k4r);
+    p.u+=h/6*(k1u+2*k2u+2*k3u+k4u);
+    // clocks, exact along the path (trapezoid on dT/dtau)
+    const f0=Math.sqrt(1-1/CFG.r0);
+    const rate=(r,u)=>{const f=1-1/r;return f0*Math.sqrt(Math.max(1e-9,u*u+f))/f;};
+    const dT=0.5*(rate(r0,u0)+rate(p.r,p.u))*h;
+    p.tau+=h;p.T+=dT;game.shaderT+=dT;
+    game.roundYears+=dT/CFG.yearTau;
+    if(p.r<p.minR)p.minR=p.r;
+    game.lastRate=dT/h;
+    remain-=h;
+    if(p.r<CFG.dieR)return 'hole';
+  }
+  return null;
+}
+
+// the tune, on the station's clock (T-units per note)
+const TUNE=[880,1, 659,1, 523,1, 659,1, 880,1.5, 784,0.5, 659,1, 587,1, 523,2, 659,1, 523,1, 440,2];
+
+// ---------------- GAME STATE ----------------
+const game={
+  state:'card',     // card | dock | fly | home | lost | end
+  pressed:false,
+  pod:{r:CFG.r0,u:0,tau:0,T:0,minR:CFG.r0},
+  round:1,
+  air:CFG.air0,
+  roundYears:0,totalYears:0,
+  maya0:25,
+  embers:[],
+  popups:[],
+  dim:1,flash:0,shake:0,shakeX:0,shakeY:0,
+  dockT:0,homeT:0,lostT:0,flyT:0,
+  clamped:true,engineDead:false,
+  shaderT:0,lastRate:1,
+  lastLine:'',lastSub:'',
+  mark3:false,mark15:false,
+  muted:false,started:false,
+  gameT:0,eventT:0,maxGap:0,
+  roundsLog:[],
+  tunePos:0,nextNoteT:0,
+  lensCache:{},trail:[],
+};
+function resetRun(){
+  game.round=1;game.totalYears=0;game.embers=[];game.roundsLog=[];
+  game.dim=1;game.popups=[];game.state='dock';game.dockT=0;
+  newRound();
+}
+function newRound(){
+  game.pod={r:CFG.r0,u:0,tau:0,T:0,minR:CFG.r0};
+  game.tunePos=0;game.nextNoteT=0;
+  game.air=airMax();game.roundYears=0;
+  game.engineDead=false;game.mark3=false;game.mark15=false;
+  game.state='dock';game.dockT=0;game.trail=[];game.lensCache={};
+}
+function noteEvent(){ // something moved, sounded or changed
+  const g=game.eventT;
+  game.maxGap=Math.max(game.maxGap,game.gameT-g);
+  game.eventT=game.gameT;
+}
+function mayaAge(){return game.maya0+game.totalYears+game.roundYears;}
+function mayaLine(){
+  const a=mayaAge();
+  if(a<28)return 'Maya waves from the window.';
+  if(a<35)return 'Maya is '+Math.floor(a)+'. She put the kettle on.';
+  if(a<45)return 'Maya is '+Math.floor(a)+'. Her daughter watched you climb out.';
+  if(a<55)return 'Maya is '+Math.floor(a)+'. Her daughter is grown.';
+  if(a<65)return 'Maya is '+Math.floor(a)+'. Her hair is white.';
+  if(a<80)return 'Maya is '+Math.floor(a)+'. She leaves the light on.';
+  if(a<95)return 'Maya is '+Math.floor(a)+'. Nobody comes to the window now.';
+  return 'The light is on. The station keeps it lit by itself.';
+}
+function dockHome(){
+  const y=game.roundYears;
+  game.totalYears+=y;
+  game.roundYears=0; // the years live in one place now: never counted twice
+  const rec={survived:true,years:y,dur:game.pod.tau/CFG.rate,minR:game.pod.minR,reason:'home'};
+  game.roundsLog.push(rec);
+  if(y<0.3){game.lastLine='+0 years';game.lastSub='you turned straight back.';game.lastDur='';}
+  else{
+    game.lastLine='+'+(y<10?y.toFixed(1):Math.round(y))+' years passed up here';
+    game.lastSub=mayaLine();
+    const s=Math.round(game.pod.tau/CFG.rate);
+    game.lastDur='the dive took you '+(s<90?('about '+s+' seconds'):('about '+Math.round(s/60*10)/10+' minutes'))+'.';
+  }
+  game.state='home';game.homeT=0;game.flash=0.7;
+  SFX.dock();
+  noteEvent();
+  window.__loground&&console.log('ROUND',JSON.stringify(rec));
+}
+function lose(reason){
+  const p=game.pod;
+  const rec={survived:false,years:0,lostYears:game.roundYears,dur:p.tau/CFG.rate,minR:p.minR,reason};
+  game.roundsLog.push(rec);
+  // the pod hangs at the shadow's edge, redshifted, its clock stopped
+  game.embers.push({x:0,y:-1.045*1.005,younger:game.totalYears,cache:{}});
+  game.state='lost';game.lostT=0;game.loseReason=reason;
+  SFX.fallSilent();
+  noteEvent();
+  window.__loground&&console.log('ROUND',JSON.stringify(rec));
+}
+
+// ---------------- INPUT ----------------
+const IS_TOUCH=(('ontouchstart' in window)||(navigator.maxTouchPoints||0)>0)&&(typeof matchMedia!=='undefined'?matchMedia('(pointer:coarse)').matches:true);
+const ov=document.getElementById('ov');
+const octx=ov.getContext('2d');
+let viewW=0,viewH=0,dpr=1;
+let CAMDBG=null;
+try{const m=location.hash.match(/cam=([\d.,-]+)/);if(m){const v=m[1].split(',').map(Number);CAMDBG={tilt:v[0],D:v[1],lookY:v[2]||0,vfill:v[3]||0,holeCY:v[4]};}}catch(e){}
+function fitCamera(){
+  const a=viewW/Math.max(1,viewH);
+  let P;
+  if(a<0.75)      P={tilt:0.55,D:9.5,lookY:0,vfill:0.80,holeCY:0.52};
+  else if(a<1.0)  P={tilt:0.72,D:11, lookY:0,vfill:0.82,holeCY:0.53};
+  else if(a<1.4)  P={tilt:0.95,D:14, lookY:0,vfill:0.82,holeCY:0.52};
+  else            P={tilt:1.00,D:16, lookY:0,vfill:0.80,holeCY:0.52};
+  if(CAMDBG)P={tilt:CAMDBG.tilt,D:CAMDBG.D,lookY:CAMDBG.lookY,vfill:CAMDBG.vfill||0.8,holeCY:CAMDBG.holeCY||0.46};
+  CFG.camTilt=P.tilt;CFG.camD=P.D;CFG.camZ=0;CFG.lookY=P.lookY;
+  CFG.fov=1;CFG.yShift=0;
+  buildCam();
+  let need=0.2;
+  const samples=[];
+  for(let i=0;i<40;i++){
+    const th=i/40*TAU;
+    const pr=lensProject(6.97*Math.cos(th),6.97*Math.sin(th),viewW,viewH,null);
+    for(const p of[pr.p,pr.s])if(p)samples.push(p);
+  }
+  for(const p of samples){
+    need=Math.max(need,Math.abs(p[1]-viewH/2)/(viewH*0.5*P.vfill));
+    if(a>=1.0)need=Math.max(need,Math.abs(p[0]-viewW/2)/(viewW*0.5*P.vfill));
+  }
+  CFG.fov=need;
+  buildCam();
+  CFG.yShift=(P.holeCY-0.5)*2;
+  buildCam();
+}
+function pollSize(){
+  const w=innerWidth,h=innerHeight,d=Math.min(devicePixelRatio||1,2);
+  if(w===viewW&&h===viewH&&d===dpr)return;
+  if(w<2||h<2)return;
+  dpr=d;viewW=w;viewH=h;
+  ov.width=Math.round(w*d);ov.height=Math.round(h*d);
+  octx.setTransform(d,0,0,d,0,0);
+  fitCamera();
+  measureWindow();
+}
+addEventListener('resize',pollSize);
+
+// ---------------- HER WINDOW ----------------
+// one lit window in the dark beside the hole. her time is the station's
+// own clock (game.pod.T): the deeper the pod sits, the faster the days
+// flicker behind her, and the age in the drawing is the age in the words.
+const WIN={mode:'none',x:0,y:0,w:0,h:0};
+function measureWindow(){
+  WIN.mode='none';
+  if(viewW<40||viewH<40)return;
+  // measure the disc's true edge: project the outer rim and keep, per
+  // column, the highest lit pixel
+  const cols=48,top=new Array(cols).fill(viewH*2);
+  for(let i=0;i<64;i++){
+    const th=i/64*TAU;
+    const pr=lensProject(7.2*Math.cos(th),7.2*Math.sin(th),viewW,viewH,null);
+    for(const p of [pr.p,pr.s]){
+      if(!p)continue;
+      const c=clamp(Math.floor(p[0]/viewW*cols),0,cols-1);
+      if(p[1]<top[c])top[c]=p[1];
+    }
+  }
+  const a=viewW/viewH, m=Math.max(12,viewH*0.016);
+  function band(){
+    const bot=Math.min.apply(null,top)-m;
+    const y0=Math.max(58,viewH*0.072);
+    const h=Math.min(bot-y0,Math.max(90,viewH*0.21));
+    if(h<88)return false;
+    WIN.mode='band';WIN.x=12;WIN.w=viewW-24;WIN.h=h;WIN.y=bot-h;
+    return true;
+  }
+  function wedge(side){
+    const y0=Math.max(20,viewH*0.03);
+    const w=Math.min(viewW*0.22,300);
+    const x0=side>0?viewW-16-w:16, x1=side>0?viewW-16:16+w;
+    const c0=clamp(Math.floor(Math.min(x0,x1)/viewW*cols),0,cols-1);
+    const c1=clamp(Math.floor(Math.max(x0,x1)/viewW*cols),0,cols-1);
+    let topY=viewH*2;
+    for(let c=c0;c<=c1;c++)topY=Math.min(topY,top[c]);
+    const h=Math.min(topY-m-y0,Math.max(180,viewH*0.36));
+    if(h<172)return false;
+    WIN.mode='wedge';WIN.x=Math.min(x0,x1);WIN.y=y0;WIN.w=w;WIN.h=h;
+    return true;
+  }
+  if(a<0.95){ if(!band())wedge(1); }
+  else if(!(wedge(1)||wedge(-1))) band();
+}
+function drawWindow(t){
+  if(WIN.mode==='none')return;
+  const g=octx;
+  const T=game.pod.T;
+  const age=mayaAge();
+  const st=game.state;
+  if(st==='fly'&&game.winFlyT==null)game.winFlyT=T;
+  if(st!=='fly')game.winFlyT=null;
+  const watch=(st==='dock'||st==='home'||st==='card'||st==='lost'||st==='end'||
+               (st==='fly'&&(T-game.winFlyT)<3));
+  // her clocks: a day is a slice of station time; deep down the slice
+  // arrives so fast the window strobes. seasons turn on the story-year.
+  const dayF=((T/4)%1+1)%1;
+  const yearF=((T/CFG.yearTau)%1+1)%1;
+  const night=(st==='lost'||st==='end'||age>=95)?1:
+    smoothstep(0.54,0.63,dayF)*(1-smoothstep(0.90,0.99,dayF));
+  const x=WIN.x,y=WIN.y,w=WIN.w,h=WIN.h;
+  // the halo on the black: stronger at her night, when the lamp is on
+  const flick=0.92+0.08*Math.sin(T*23.7);
+  const halo=g.createRadialGradient(x+w/2,y+h/2,h*0.2,x+w/2,y+h/2,Math.max(w,h)*0.95);
+  halo.addColorStop(0,`rgba(255,190,110,${(0.10+0.16*night)*flick})`);
+  halo.addColorStop(1,'rgba(255,190,110,0)');
+  g.fillStyle=halo;g.fillRect(x-w*0.35,y-h*0.45,w*1.7,h*1.9);
+  // the frame
+  const fr=Math.max(3,h*0.035);
+  g.fillStyle='#151009';
+  g.fillRect(x-fr,y-fr,w+2*fr,h+2*fr);
+  g.fillStyle='#241a10';
+  g.fillRect(x-fr*0.4,y-fr*0.4,w+fr*0.8,h+fr*0.8);
+  g.save();
+  g.beginPath();g.rect(x,y,w,h);g.clip();
+  // the room's wall: seasons tint it, night dims it
+  const sea=[ [255,222,165],[255,206,135],[250,182,112],[214,204,188] ]; // spring..winter
+  const si=yearF*4, s0=Math.floor(si)%4, s1=(s0+1)%4, sk=si-Math.floor(si);
+  let wr=sea[s0][0]+(sea[s1][0]-sea[s0][0])*sk;
+  let wg=sea[s0][1]+(sea[s1][1]-sea[s0][1])*sk;
+  let wb=sea[s0][2]+(sea[s1][2]-sea[s0][2])*sk;
+  const dimK=1-night*0.62;
+  wr*=dimK;wg*=dimK*0.86;wb*=dimK*0.72;
+  const wall=g.createLinearGradient(0,y,0,y+h);
+  wall.addColorStop(0,`rgb(${wr|0},${wg|0},${wb|0})`);
+  wall.addColorStop(1,`rgb(${wr*0.55|0},${wg*0.55|0},${wb*0.55|0})`);
+  g.fillStyle=wall;g.fillRect(x,y,w,h);
+  const X=(u)=>x+u*w, Y=(v)=>y+v*h;
+  // floor band
+  g.fillStyle=`rgba(60,34,18,${0.55})`;g.fillRect(x,Y(0.86),w,h*0.14);
+  // curtains
+  g.fillStyle='rgba(70,30,26,0.9)';
+  g.fillRect(x,y,w*0.075,h);g.fillRect(x+w*0.925,y,w*0.075,h);
+  g.fillStyle='rgba(70,30,26,0.55)';
+  g.fillRect(x+w*0.075,y,w*0.02,h*0.5);g.fillRect(x+w*0.905,y,w*0.02,h*0.5);
+  // a small framed picture on the wall
+  g.fillStyle='rgba(40,24,16,0.85)';g.fillRect(X(0.68),Y(0.16),w*0.13,h*0.16);
+  g.fillStyle=`rgba(${wr*0.8|0},${wg*0.8|0},${wb*0.8|0},0.9)`;g.fillRect(X(0.69),Y(0.175),w*0.11,h*0.13);
+  // the table and the chair. the chair stays when there is nobody left for it
+  g.fillStyle='rgba(46,28,16,0.95)';
+  g.fillRect(X(0.52),Y(0.66),w*0.42,h*0.035);
+  g.fillRect(X(0.55),Y(0.695),w*0.03,h*0.305);
+  g.fillRect(X(0.88),Y(0.695),w*0.03,h*0.305);
+  // the empty chair, at her old place by the table
+  g.fillRect(X(0.60),Y(0.50),w*0.022,h*0.30);
+  g.fillRect(X(0.60),Y(0.68),w*0.10,h*0.028);
+  g.fillRect(X(0.60),Y(0.708),w*0.022,h*0.29);
+  g.fillRect(X(0.678),Y(0.708),w*0.022,h*0.29);
+  // the lamp: on at her night
+  const lampX=0.86;
+  g.fillStyle='#2a1a10';g.fillRect(X(lampX)-w*0.006,Y(0.42),w*0.012,h*0.24);
+  if(night>0.25){
+    const lg=g.createRadialGradient(X(lampX),Y(0.38),0,X(lampX),Y(0.38),w*0.30);
+    lg.addColorStop(0,`rgba(255,220,150,${0.55*night})`);
+    lg.addColorStop(1,'rgba(255,220,150,0)');
+    g.fillStyle=lg;g.fillRect(X(lampX)-w*0.3,Y(0.08),w*0.6,h*0.6);
+  }
+  g.fillStyle=night>0.25?'#ffd98f':'#3a2a1a';
+  g.beginPath();g.moveTo(X(lampX)-w*0.045,Y(0.42));g.lineTo(X(lampX)+w*0.045,Y(0.42));
+  g.lineTo(X(lampX)+w*0.028,Y(0.31));g.lineTo(X(lampX)-w*0.028,Y(0.31));g.closePath();g.fill();
+  // the plant on the sill: it is bigger every time you look again
+  const plantH=h*Math.min(0.34,0.14+0.002*Math.max(0,age-25)*8);
+  g.strokeStyle='rgba(46,82,48,0.9)';g.lineWidth=Math.max(1,h*0.012);g.lineCap='round';
+  for(let i=-2;i<=2;i++){
+    g.beginPath();g.moveTo(X(0.13),Y(0.9));
+    g.quadraticCurveTo(X(0.13)+i*plantH*0.14,Y(0.9)-plantH*0.6,X(0.13)+i*plantH*0.20,Y(0.9)-plantH*(0.85+0.1*Math.sin(i*7)));
+    g.stroke();
+  }
+  g.fillStyle='#7a3a26';g.fillRect(X(0.13)-plantH*0.16,Y(0.9),plantH*0.32,plantH*0.28);
+  // winter: snow against the glass, falling on her clock
+  const winter=smoothstep(0.70,0.78,yearF)*(1-smoothstep(0.95,1.0,yearF));
+  if(winter>0.05){
+    g.fillStyle=`rgba(245,248,255,${0.5*winter})`;
+    for(let i=0;i<22;i++){
+      const sx=((i*0.617+Math.sin(i*3.3)*0.1)%1+1)%1;
+      const sy=((i*0.381+T*0.045*(0.5+game.lastRate*0.5))%1);
+      g.fillRect(x+sx*w,y+sy*h*0.8,Math.max(1,h*0.012),Math.max(1,h*0.012));
+    }
+  }
+  // ---------- the people ----------
+  const FIG='#241a22';
+  function figure(fx,floorY,H,o){
+    // o: {hair:'long'|'bun',grey:null|'#',stoop:0..1,cane,wave,watch,sit,t}
+    o=o||{};const stp=o.stoop||0;
+    const shY=floorY-H*0.72;
+    const headR=H*0.105;
+    const headX=fx+stp*H*0.05, headY=shY-headR*1.1+stp*H*0.03;
+    g.fillStyle=FIG;
+    if(o.sit){
+      g.beginPath();g.moveTo(fx-H*0.16,floorY);g.lineTo(fx-H*0.10,shY+H*0.18);
+      g.lineTo(fx+H*0.10,shY+H*0.18);g.lineTo(fx+H*0.16,floorY);g.closePath();g.fill();
+      g.beginPath();g.arc(headX,shY+H*0.18-headR*1.05,headR,0,TAU);g.fill();
+    }else{
+      g.beginPath();g.moveTo(fx-H*0.11,shY);
+      g.quadraticCurveTo(fx,shY-H*0.03,fx+H*0.11,shY);
+      g.lineTo(fx+H*0.20,floorY);
+      g.quadraticCurveTo(fx,floorY+H*0.015,fx-H*0.20,floorY);
+      g.closePath();g.fill();
+      g.beginPath();g.arc(headX,headY,headR,0,TAU);g.fill();
+    }
+    if(o.hair==='long'){
+      g.fillRect(headX-headR*1.05,headY-headR*0.5,headR*0.5,headR*2.6);
+      g.fillRect(headX+headR*0.55,headY-headR*0.5,headR*0.5,headR*2.6);
+    }else{
+      g.beginPath();g.arc(headX,headY-headR*1.05,headR*0.5,0,TAU);g.fill();
+      if(o.grey){g.fillStyle=o.grey;g.beginPath();g.arc(headX,headY-headR*0.15,headR*1.02,Math.PI,0);g.fill();g.fillStyle=FIG;}
+    }
+    g.strokeStyle=FIG;g.lineCap='round';g.lineWidth=H*0.055;
+    const aY=o.sit?shY+H*0.20:shY+H*0.05;
+    if(o.watch){ // one hand flat on the glass, toward you
+      g.beginPath();g.moveTo(fx+H*0.10,aY);g.lineTo(fx+H*0.25,aY-H*0.16);g.stroke();
+      g.beginPath();g.arc(fx+H*0.26,aY-H*0.17,H*0.04,0,TAU);g.fill();
+      g.beginPath();g.moveTo(fx-H*0.10,aY);g.lineTo(fx-H*0.16,aY+H*0.26);g.stroke();
+    }else if(o.wave){
+      const wv=Math.sin((o.t||0)*2.5)*H*0.05;
+      g.beginPath();g.moveTo(fx+H*0.10,aY);g.lineTo(fx+H*0.27+wv,aY-H*0.30);g.stroke();
+      g.beginPath();g.moveTo(fx-H*0.10,aY);g.lineTo(fx-H*0.16,aY+H*0.26);g.stroke();
+    }else{
+      g.beginPath();g.moveTo(fx-H*0.10,aY);g.lineTo(fx-H*0.17,aY+H*0.27);g.stroke();
+      g.beginPath();g.moveTo(fx+H*0.10,aY);g.lineTo(fx+H*0.17,aY+H*0.27);g.stroke();
+    }
+    if(o.cane){g.beginPath();g.moveTo(fx+H*0.17,aY+H*0.27);g.lineTo(fx+H*0.22,floorY);g.stroke();}
+  }
+  function catFig(cx,cy,s,curled){
+    g.fillStyle=FIG;
+    if(curled){g.beginPath();g.arc(cx,cy-s*0.3,s*0.5,0,TAU);g.fill();
+      g.beginPath();g.arc(cx+s*0.3,cy-s*0.55,s*0.22,0,TAU);g.fill();return;}
+    g.beginPath();g.ellipse(cx,cy-s*0.28,s*0.45,s*0.22,0,0,TAU);g.fill();
+    g.beginPath();g.arc(cx+s*0.42,cy-s*0.45,s*0.17,0,TAU);g.fill();
+    g.beginPath();g.moveTo(cx+s*0.34,cy-s*0.58);g.lineTo(cx+s*0.40,cy-s*0.74);g.lineTo(cx+s*0.47,cy-s*0.58);g.closePath();g.fill();
+    g.strokeStyle=FIG;g.lineWidth=s*0.09;g.lineCap='round';
+    const tw=Math.sin(t*2.1)*s*0.15;
+    g.beginPath();g.moveTo(cx-s*0.42,cy-s*0.3);
+    g.quadraticCurveTo(cx-s*0.75,cy-s*0.55+tw,cx-s*0.6,cy-s*0.85+tw);g.stroke();
+  }
+  const floorU=0.97, FY=Y(floorU);
+  const mH=h*(0.62-0.05*clamp((age-50)/30,0,1)); // she gets a little smaller
+  const stoop=clamp((age-50)/28,0,1);
+  const grey=age<50?null:(age<62?'#9a8f7e':'#d3c9b8');
+  const childAge=age-36;
+  if(age<95){
+    if(watch){
+      // at the glass, looking at you. coming home, she waves.
+      figure(X(0.42),FY,mH,{hair:age<35?'long':'bun',grey,stoop,cane:age>=68,
+        watch:st!=='home',wave:st==='home',t});
+      if(childAge>=3&&childAge<17){
+        const chH=mH*Math.min(0.85,0.34+childAge*0.045);
+        if(childAge<9){ // she stands on a box to see out
+          g.fillStyle='#8a5c30';
+          g.fillRect(X(0.60),FY-h*0.12,w*0.09,h*0.12);
+          figure(X(0.645),FY-h*0.12,chH,{hair:'long',watch:true});
+        }else figure(X(0.64),FY,chH,{hair:'long',watch:true});
+      }
+    }else{
+      // she lives her life. deep down this strobes with the days.
+      const spots=[0.40,0.86,0.20,0.62];       // table, kitchen, plant, chair
+      const modes=['sit','stand','stand','sit'];
+      let seg,k;
+      if(game.lastRate>2.2){seg=Math.floor(dayF*4)%4;k=0;}
+      else{const cyc=T*0.30;seg=Math.floor(cyc)%4;k=smoothstep(0.78,0.97,cyc-Math.floor(cyc));}
+      const mx=spots[seg]+(spots[(seg+1)%4]-spots[seg])*k;
+      figure(X(mx),FY,mH*(modes[seg]==='sit'?1.02:1),
+        {hair:age<35?'long':'bun',grey,stoop,cane:age>=68,sit:modes[seg]==='sit'});
+      if(childAge>=3&&childAge<17){
+        const chH=mH*Math.min(0.85,0.34+childAge*0.045);
+        const cxp=0.5+0.3*Math.sin(T*0.9);     // she plays, she runs
+        figure(X(cxp),FY,chH,{hair:'long'});
+      }else if(childAge>=17&&dayF<0.3){
+        figure(X(0.30),FY,mH*0.95,{hair:'bun',watch:true}); // the daughter, grown, looks out
+      }
+      // somebody came home, for a while
+      if(age>=27&&age<58&&dayF>0.3&&dayF<0.65)
+        figure(X(0.66),FY,mH*1.06,{sit:true});
+    }
+  }
+  // the new cat
+  if(age>=55){
+    const curled=(age>=95)||(Math.floor(T/6)%3===0);
+    const cxp=curled?0.80:0.15+0.7*((T*0.07)%1);
+    catFig(X(cxp),FY,h*0.10,curled);
+  }
+  // the glass: mullions and one streak of reflected light
+  g.fillStyle='rgba(20,12,8,0.95)';
+  g.fillRect(x+w*0.485,y,w*0.03,h);
+  g.fillRect(x,y+h*0.42,w,h*0.035);
+  g.fillStyle='rgba(255,255,255,0.06)';
+  g.beginPath();g.moveTo(x+w*0.12,y);g.lineTo(x+w*0.30,y);g.lineTo(x+w*0.16,y+h);g.lineTo(x+w*0.04,y+h);g.closePath();g.fill();
+  g.restore();
+  // the sill
+  g.fillStyle='#151009';
+  g.fillRect(x-fr*1.6,y+h,w+fr*3.2,fr*1.2);
+}
+
+try{parent.postMessage({type:'disco-resize',height:Math.min(900,Math.max(500,Math.round(innerHeight)))},'*');}catch(e){}
+
+const pointers={};
+let keyHeld=false;
+function syncPress(){
+  const np=keyHeld||Object.keys(pointers).length>0;
+  if(np!==game.pressed){game.pressed=np;noteEvent();if(np)SFX.resume();}
+}
+const QBTN={r:17};
+function qbtnHit(x,y){return Math.hypot(x-28,y-28)<QBTN.r+10;}
+function cardH(){return Math.min(viewH*0.72,IS_TOUCH?400:430);}
+function startBtnRect(){
+  const ch=cardH();
+  return {x:(viewW-170)/2,y:viewH/2+ch/2-64,w:170,h:48};
+}
+function startFromCard(){
+  game.state='dock';game.dockT=0;
+  if(!game.started){game.started=true;resetRun();}
+  SFX.blip();
+}
+function onDown(x,y,id){
+  SFX.unlock();SFX.resume();
+  if(game.state==='card'){
+    const b=startBtnRect();
+    if(x>=b.x&&x<=b.x+b.w&&y>=b.y&&y<=b.y+b.h)startFromCard();
+    return;
+  }
+  if(game.started&&qbtnHit(x,y)){game.prevState=game.state;game.state='card';return;}
+  if(game.state==='end'){resetRun();return;}
+  pointers[id]={x,y};
+  syncPress();
+}
+function onUp(x,y,id){
+  delete pointers[id];
+  syncPress();
+}
+ov.addEventListener('pointerdown',e=>{e.preventDefault();onDown(e.clientX,e.clientY,e.pointerId);});
+ov.addEventListener('pointerup',e=>{e.preventDefault();onUp(e.clientX,e.clientY,e.pointerId);});
+ov.addEventListener('pointercancel',e=>{onUp(e.clientX,e.clientY,e.pointerId);});
+addEventListener('keydown',e=>{
+  if(e.repeat)return;
+  SFX.unlock();
+  if(game.state==='card'){
+    if(e.key===' '||e.key==='Enter'||e.key==='Escape')startFromCard();
+    return;
+  }
+  if(e.key==='?'||e.key==='h'||e.key==='H'){game.prevState=game.state;game.state='card';return;}
+  if(e.key==='m'||e.key==='M'){game.muted=!game.muted;return;}
+  if(game.state==='end'&&(e.key===' '||e.key==='Enter')){resetRun();return;}
+  if(e.key===' '||e.key==='ArrowUp'||e.key==='w'||e.key==='W'){keyHeld=true;syncPress();}
+});
+addEventListener('keyup',e=>{
+  if(e.key===' '||e.key==='ArrowUp'||e.key==='w'||e.key==='W'){keyHeld=false;syncPress();}
+});
+// Disco's own player carries the volume now; nothing on the page toggles sound.
+
+// ---------------- AUDIO ----------------
+const SFX=(()=>{
+  let ac=null,master=null,engG=null,engBP=null,engO=null,engOG=null;
+  function unlock(){
+    if(ac)return;
+    try{
+      ac=new(window.AudioContext||window.webkitAudioContext)();
+      master=ac.createGain();master.gain.value=0.9;master.connect(ac.destination);
+      // deep room: brown noise through lowpass
+      const len=ac.sampleRate*2,buf=ac.createBuffer(1,len,ac.sampleRate),d=buf.getChannelData(0);
+      let last=0;for(let i=0;i<len;i++){const w=Math.random()*2-1;last=(last+0.02*w)/1.02;d[i]=last*3.2;}
+      const src=ac.createBufferSource();src.buffer=buf;src.loop=true;
+      const lp=ac.createBiquadFilter();lp.type='lowpass';lp.frequency.value=90;
+      const rg=ac.createGain();rg.gain.value=0.14;
+      src.connect(lp);lp.connect(rg);rg.connect(master);src.start();
+      const lfo=ac.createOscillator(),lg=ac.createGain();
+      lfo.frequency.value=0.11;lg.gain.value=0.05;lfo.connect(lg);lg.connect(rg.gain);lfo.start();
+      const sub=ac.createOscillator(),sg=ac.createGain();
+      sub.frequency.value=36;sg.gain.value=0.045;sub.connect(sg);sg.connect(master);sub.start();
+      // engine: filtered noise + a low saw
+      const nl=ac.sampleRate*1,nbuf=ac.createBuffer(1,nl,ac.sampleRate),nd=nbuf.getChannelData(0);
+      for(let i=0;i<nl;i++)nd[i]=Math.random()*2-1;
+      const ns=ac.createBufferSource();ns.buffer=nbuf;ns.loop=true;
+      engBP=ac.createBiquadFilter();engBP.type='bandpass';engBP.frequency.value=420;engBP.Q.value=0.7;
+      engG=ac.createGain();engG.gain.value=0;
+      ns.connect(engBP);engBP.connect(engG);engG.connect(master);ns.start();
+      engO=ac.createOscillator();engO.type='sawtooth';engO.frequency.value=52;
+      engOG=ac.createGain();engOG.gain.value=0;
+      engO.connect(engOG);engOG.connect(master);engO.start();
+    }catch(e){ac=null;}
+  }
+  function env(g,t0,a,peak,dec){
+    g.gain.setValueAtTime(0.0001,t0);g.gain.linearRampToValueAtTime(peak,t0+a);
+    g.gain.exponentialRampToValueAtTime(0.0001,t0+a+dec);
+  }
+  function tone(t0,f0,f1,dur,peak,type){
+    if(!ac||game.muted)return;
+    const o=ac.createOscillator();o.type=type||'sine';
+    o.frequency.setValueAtTime(f0,t0);o.frequency.exponentialRampToValueAtTime(Math.max(f1,1),t0+dur);
+    const g=ac.createGain();env(g,t0,0.005,peak,dur);
+    o.connect(g);g.connect(master);o.start(t0);o.stop(t0+dur+0.1);
+  }
+  // the station's music box. notes live on the station's clock: heard from
+  // down the well they arrive faster and higher.
+  const TUNE=[880,1, 659,1, 523,1, 659,1, 880,1.5, 784,0.5, 659,1, 587,1, 523,2, 659,1, 523,1, 440,2];
+  const TUNELEN=TUNE.reduce((a,v,i)=>a+(i%2?v:0),0);
+  let tunePos=0,nextNoteT=0;
+  // the station's music box. tick() owns the schedule (so the tests count
+  // the notes even with no sound device); this only plays one note.
+  // heard from down the well the notes arrive faster and higher.
+  function playNote(f,rate){
+    if(!ac||game.muted)return;
+    const now=ac.currentTime;
+    const ff=f*rate;
+    const dd=clamp(0.42/rate,0.05,0.5);
+    const o=ac.createOscillator();o.type='triangle';o.frequency.value=ff;
+    const o2=ac.createOscillator();o2.type='sine';o2.frequency.value=ff*2;
+    const g=ac.createGain();env(g,now,0.004,0.16,dd);
+    const g2=ac.createGain();env(g2,now,0.004,0.05,dd*0.7);
+    o.connect(g);g.connect(master);o2.connect(g2);g2.connect(master);
+    o.start(now);o.stop(now+dd+0.1);o2.start(now);o2.stop(now+dd+0.1);
+  }
+  return{
+    unlock,
+    resume(){if(ac&&ac.state==='suspended')ac.resume();},
+    playNote,
+    engine(on,strain){
+      if(!ac)return;
+      const g=(on&&!game.muted)?0.11:0;
+      engG.gain.setTargetAtTime(g,ac.currentTime,0.05);
+      engOG.gain.setTargetAtTime(g*0.5,ac.currentTime,0.05);
+      engBP.frequency.setTargetAtTime(380+500*strain,ac.currentTime,0.1);
+      engO.frequency.setTargetAtTime(52+30*strain,ac.currentTime,0.1);
+    },
+    blip(){if(!ac||game.muted)return;tone(ac.currentTime,660,660,0.07,0.15,'triangle');},
+    clampTick(n){if(!ac||game.muted)return;tone(ac.currentTime,n?880:440,n?880:440,0.08,0.18,'square');},
+    danger(k){if(!ac||game.muted)return;tone(ac.currentTime,1150+900*k,1150+900*k,0.045,0.14,'square');noteEvent();},
+    airLow(){if(!ac||game.muted)return;const t=ac.currentTime;tone(t,980,980,0.06,0.12,'sine');tone(t+0.12,980,980,0.06,0.1,'sine');},
+    mark(){if(!ac||game.muted)return;const t=ac.currentTime;tone(t,520,520,0.12,0.14,'triangle');tone(t+0.09,390,390,0.14,0.12,'triangle');},
+    dock(){if(!ac||game.muted)return;const t=ac.currentTime;
+      [523,659,784].forEach((f,i)=>tone(t+i*0.09,f,f,0.3,0.22,'triangle'));},
+    fallSilent(){if(!ac||game.muted)return;const t=ac.currentTime;
+      tone(t,260,26,2.4,0.4,'sine');tone(t,70,22,2.8,0.5,'triangle');},
+  };
+})();
+
+// ---------------- MAIN LOOP ----------------
+let lastT=0,fpsAcc=0,fpsN=0,fpsT=0;
+function popup(x,y,txt){game.popups.push({x,y,txt,age:0});noteEvent();}
+
+function tick(dt){
+  if(game.started&&game.state!=='end')game.gameT+=dt;
+  game.flash*=Math.pow(0.02,dt);
+  game.shake*=Math.pow(0.005,dt);
+  game.shakeX=(Math.random()-0.5)*0.012*game.shake;
+  game.shakeY=(Math.random()-0.5)*0.012*game.shake;
+  for(const p of game.popups)p.age+=dt;
+  game.popups=game.popups.filter(p=>p.age<1.4);
+
+  const p=game.pod;
+  if(game.state==='dock'){
+    game.dockT+=dt;
+    // the world keeps one-to-one time while you are clamped
+    const dT=dt*CFG.rate;
+    p.T+=dT;p.tau+=0;game.shaderT+=dT;game.lastRate=1;
+    const left=CFG.clampT-game.dockT;
+    const n=Math.ceil(left);
+    if(n!==game._clampN){game._clampN=n;if(n>0){SFX.clampTick(n===1);noteEvent();}}
+    if(left<=0){game.state='fly';game.flyT=0;SFX.clampTick(true);noteEvent();}
+  }
+  if(game.state==='fly'){
+    game.flyT+=dt;
+    game.air-=dt*CFG.rate*(game.engineDead?0.0:1.0); // air counts your own time
+    if(game.air<=0&&!game.engineDead){game.engineDead=true;game.air=0;popup(0,-p.r,'the air is gone');SFX.airLow();}
+    if(game.air>0&&game.air/airMax()<0.25){
+      game._airBeep=(game._airBeep||0)-dt;
+      if(game._airBeep<=0){game._airBeep=1.5;SFX.airLow();}
+    }
+    const ev=stepPod(dt*CFG.rate);
+    // trail
+    game.trail.push({r:p.r});
+    if(game.trail.length>16)game.trail.shift();
+    // milestones
+    if(!game.mark3&&p.r<3){game.mark3=true;popup(0,-3,'past the last orbit');SFX.mark();}
+    if(!game.mark15&&p.r<1.5){game.mark15=true;popup(0,-1.5,'inside the light ring');SFX.mark();game.flash=0.5;}
+    // danger: falling faster than a full burn can stop
+    const um2=umax2(p.r);
+    if(p.u<0&&um2>0){
+      const d=p.u*p.u/um2;
+      if(d>0.5){
+        game._dg=(game._dg||0)-dt*(0.5+3*d);
+        if(game._dg<=0){game._dg=0.5;SFX.danger(clamp(d-0.5,0,1));}
+      }
+    }
+    // engine sound
+    const strain=clamp(1.2-p.r/3,0,1);
+    SFX.engine(game.pressed&&!game.engineDead,strain);
+    if(game.pressed)noteEvent();
+    if(Math.abs(p.u)>1e-4)noteEvent();
+    if(ev==='hole'){lose('the hole kept you');}
+    else if(game.flyT>0.4&&p.r>=CFG.r0-1e-9&&p.u>0){dockHome();}
+    if(game.engineDead){game._deadT=(game._deadT||0)+dt;if(game._deadT>14)lose('the pod drifted away in the dark');}
+  }else{
+    SFX.engine(false,0);
+  }
+  if(game.state==='home'){
+    game.homeT+=dt;
+    const dT=dt*CFG.rate;
+    p.T+=dT;game.shaderT+=dT;game.lastRate=1;
+    if(game.homeT>2.3){game.round++;newRound();}
+  }
+  if(game.state==='lost'){
+    game.lostT+=dt;
+    game.dim=Math.max(0.06,game.dim*Math.pow(0.25,dt));
+    if(game.lostT>2.6){game.state='end';game.endT=0;}
+  }else if(game.state!=='lost'){
+    game.dim=Math.min(1,game.dim+dt*2);
+  }
+  if(game.state==='end')game.endT=(game.endT||0)+dt;
+  // the music box runs on the station's clock, always
+  {
+    let guard=0;
+    while(p.T>=game.nextNoteT&&guard++<8){
+      const i=game.tunePos*2;
+      if(game.state!=='lost'&&game.state!=='end')SFX.playNote(TUNE[i],clamp(game.lastRate,0.6,9));
+      noteEvent();
+      game.nextNoteT+=TUNE[i+1];
+      game.tunePos=(game.tunePos+1)%(TUNE.length/2);
+    }
+    if(game.nextNoteT<p.T-4)game.nextNoteT=p.T;
+  }
+}
+window.stepGame=function(dtReal){
+  if(game.state==='card')return;
+  tick(clamp(dtReal,0.0005,0.05)*SPEED);
+};
+function frame(ms){
+  const t=ms*0.001;
+  pollSize();
+  let dt=Math.min(0.05,lastT?t-lastT:0.016)*SPEED;lastT=t;
+  fpsAcc+=dt;fpsN++;fpsT+=dt;
+  if(fpsT>2){
+    const fps=fpsN/fpsAcc;fpsAcc=0;fpsN=0;fpsT=0;
+    if(fps<45){
+      if(stepCount>56)stepCount=Math.max(56,stepCount-28);
+      else if(phiMax>6.6)phiMax=Math.max(6.6,phiMax-1.2);
+      else if(renderScale>0.5)renderScale=Math.max(0.5,renderScale*0.9);
+      noiseMix=Math.max(0.35,noiseMix-0.2);
+    }
+    else if(fps>57){
+      if(renderScale<0.75)renderScale=Math.min(0.75,renderScale*1.06);
+      if(stepCount<120)stepCount=Math.min(120,stepCount+8);
+      phiMax=Math.min(9.5,phiMax+0.4);
+      noiseMix=Math.min(1,noiseMix+0.1);
+    }
+    window.__fps=fps;
+  }
+
+  if(game.state!=='card')tick(dt);
+
+  if(window.__headless){requestAnimationFrame(frame);return;}
+  drawGL();
+  if(document.title==='SHEET-READY')return;
+  drawOverlay(t);
+  requestAnimationFrame(frame);
+}
+
+// ---------------- OVERLAY DRAW ----------------
+function fmtY(y){return y<10?(Math.round(y*10)/10).toString():Math.round(y).toString();}
+// centered text that never touches the screen edge: shrink to fit (min 16),
+// on a dark plate when it could land on the disc
+function ctext(txt,y,base,weight,color,plate){
+  let s=base;
+  octx.font=`${weight||500} ${s}px ui-monospace,monospace`;
+  const w0=octx.measureText(txt).width;
+  if(w0>viewW*0.88)s=Math.max(16,Math.floor(s*viewW*0.88/w0));
+  octx.font=`${weight||500} ${s}px ui-monospace,monospace`;
+  const w=octx.measureText(txt).width;
+  octx.textAlign='center';
+  if(plate){
+    rr(viewW/2-w/2-10,y-s*0.98,w+20,s*1.5,8);
+    octx.fillStyle='rgba(5,3,2,0.72)';octx.fill();
+  }
+  if(color)octx.fillStyle=color;
+  octx.fillText(txt,viewW/2,y);
+}
+// split a line at its first sentence break: "Maya is 42. Her daughter ..." -> two lines
+function twoLines(txt){
+  const i=txt.indexOf('. ');
+  if(i<0)return [txt];
+  const a=txt.slice(0,i+1),b=txt.slice(i+2);
+  return b?[a,b]:[a];
+}
+function drawOverlay(t){
+  octx.clearRect(0,0,viewW,viewH);
+  octx.globalCompositeOperation='lighter';
+  const p=game.pod;
+  const podXY=[0,-p.r];
+
+  // the station: a short bright arc of the ring at the bottom of the table,
+  // with Maya's window-light blinking on her clock
+  {
+    const pts=[];
+    for(let i=-5;i<=5;i++){
+      const a=-Math.PI/2+i*0.022;
+      const s=lensProject(6.15*Math.cos(a),6.15*Math.sin(a),viewW,viewH,game._stC&&(game._stC[i+5]||(game._stC[i+5]={}))).p;
+      if(s)pts.push(s);
+    }
+    if(pts.length>1){
+      octx.strokeStyle='rgba(200,220,255,'+(0.85*game.dim+0.1)+')';
+      octx.lineWidth=Math.max(3,viewH*0.007);octx.lineCap='round';
+      octx.shadowColor='rgba(150,190,255,0.8)';octx.shadowBlur=12;
+      octx.beginPath();octx.moveTo(pts[0][0],pts[0][1]);
+      for(const q of pts)octx.lineTo(q[0],q[1]);
+      octx.stroke();octx.shadowBlur=0;
+    }
+    // her window
+    const wpos=lensProject(0,-6.15,viewW,viewH,game._winC||(game._winC={})).p;
+    if(wpos){
+      const blink=0.35+0.65*(0.5+0.5*Math.sin(p.T*2.5));
+      octx.fillStyle=`rgba(255,230,170,${blink})`;
+      octx.shadowColor='rgba(255,220,150,0.9)';octx.shadowBlur=14;
+      octx.beginPath();octx.arc(wpos[0],wpos[1],Math.max(3,viewH*0.006),0,TAU);octx.fill();
+      octx.shadowBlur=0;
+      game._winPos=wpos;
+    }
+  }
+
+  // the pod (primary + far-side ghost), with its flame when the engine burns
+  if(game.state!=='lost'&&game.state!=='end'){
+    const pr=lensProject(podXY[0],podXY[1],viewW,viewH,game.lensCache);
+    if(pr.p)game.lastPodScreen=pr.p;
+    const red=Math.sqrt(Math.max(0,1-1/p.r));
+    const heat=1-red;
+    const col=`rgba(255,${Math.floor(235-150*heat)},${Math.floor(190-160*heat)},`;
+    // deep down the image freezes at the shadow's edge and reddens: grow
+    // the glow so you can still find yourself there
+    const rad=Math.max(3.5,viewH*0.013)*(1+heat*0.9);
+    for(const [pos,alpha] of [[pr.p,1],[pr.s,0.5]]){
+      if(!pos)continue;
+      const rr2=rad*(pos===pr.s?0.7:1);
+      octx.fillStyle=`rgba(20,8,4,${0.5*alpha})`;
+      octx.beginPath();octx.arc(pos[0],pos[1],rr2*1.8,0,TAU);octx.fill();
+      octx.fillStyle=col+alpha+')';
+      octx.shadowColor=`rgba(255,200,120,${alpha})`;octx.shadowBlur=16;
+      octx.beginPath();octx.arc(pos[0],pos[1],rr2,0,TAU);octx.fill();
+      octx.shadowBlur=0;
+    }
+    // the flame, thrown away from the hole (toward the station's light)
+    if(game.pressed&&!game.engineDead&&pr.p&&(game.state==='fly')){
+      const home=game._winPos||[viewW/2,viewH*0.9];
+      let dx=home[0]-pr.p[0],dy=home[1]-pr.p[1];
+      const dl=Math.hypot(dx,dy)||1;dx/=dl;dy/=dl;
+      const fl=rad*(2.2+Math.random()*1.6);
+      const g=octx.createLinearGradient(pr.p[0],pr.p[1],pr.p[0]+dx*fl,pr.p[1]+dy*fl);
+      g.addColorStop(0,'rgba(255,240,200,0.95)');
+      g.addColorStop(0.5,'rgba(255,160,70,0.55)');
+      g.addColorStop(1,'rgba(255,80,20,0)');
+      octx.fillStyle=g;
+      octx.beginPath();
+      octx.moveTo(pr.p[0]-dy*rad*0.8,pr.p[1]+dx*rad*0.8);
+      octx.lineTo(pr.p[0]+dy*rad*0.8,pr.p[1]-dx*rad*0.8);
+      octx.lineTo(pr.p[0]+dx*fl,pr.p[1]+dy*fl);
+      octx.closePath();octx.fill();
+    }
+    // trail
+    if(game.trail.length>1){
+      octx.strokeStyle='rgba(255,190,110,0.30)';octx.lineWidth=2;
+      octx.beginPath();let started=false;
+      for(const tp of game.trail){
+        if(!tp.c)tp.c={};
+        const s=lensProject(0,-tp.r,viewW,viewH,tp.c).p;if(!s)continue;
+        if(!started){octx.moveTo(s[0],s[1]);started=true;}else octx.lineTo(s[0],s[1]);
+      }
+      octx.stroke();
+    }
+  }
+
+  // embers: the pod you lost, hanging at the shadow's edge
+  for(const e of game.embers){
+    const tw=0.75+0.25*Math.sin(t*2.3+7);
+    const glow=game.state==='end'?1.35:1.0;
+    const pos=lensProject(e.x,e.y,viewW,viewH,e.cache).p;
+    e.screen=pos;
+    if(!pos)continue;
+    const g=octx.createRadialGradient(pos[0],pos[1],0,pos[0],pos[1],14*glow);
+    g.addColorStop(0,`rgba(255,80,40,${0.75*tw*glow})`);
+    g.addColorStop(0.4,`rgba(200,40,15,${0.35*tw*glow})`);
+    g.addColorStop(1,'rgba(120,10,0,0)');
+    octx.fillStyle=g;
+    octx.beginPath();octx.arc(pos[0],pos[1],14*glow,0,TAU);octx.fill();
+  }
+
+  // popups: each on its own dark plate, so they read even over the bright wood
+  octx.textAlign='center';
+  const popS=Math.max(16,viewH*0.02);
+  octx.font=`600 ${popS}px ui-monospace,monospace`;
+  for(const pp of game.popups){
+    if(!pp.c)pp.c={};
+    const s=lensProject(pp.x,pp.y,viewW,viewH,pp.c).p;if(!s)continue;
+    const py=s[1]-20-pp.age*26;
+    const pw=octx.measureText(pp.txt).width;
+    rr(s[0]-pw/2-9,py-popS*0.98,pw+18,popS*1.5,7);
+    octx.fillStyle=`rgba(5,3,2,${0.72*(1-pp.age/1.4)})`;octx.fill();
+    octx.fillStyle=`rgba(255,230,180,${1-pp.age/1.4})`;
+    octx.fillText(pp.txt,s[0],py);
+  }
+
+  octx.globalCompositeOperation='source-over';
+
+  drawWindow(t);
+
+  const fs=Math.max(14,viewH*0.017);
+  // the "?" button
+  if(game.started&&game.state!=='card'){
+    octx.beginPath();octx.arc(28,28,QBTN.r,0,TAU);
+    octx.strokeStyle='rgba(255,235,205,0.5)';octx.lineWidth=1.5;octx.stroke();
+    octx.textAlign='center';octx.fillStyle='rgba(255,235,205,0.75)';
+    octx.font=`500 ${fs}px ui-monospace,monospace`;
+    octx.fillText('?',28,28+fs*0.35);
+  }
+  // HUD: her age and the years you have missed, ticking live
+  if(game.started&&game.state!=='card'&&game.state!=='end'){
+    octx.textAlign='left';
+    octx.font=`600 ${Math.max(15,viewH*0.02)}px ui-monospace,monospace`;
+    const deep=game.state==='fly'&&p.r<2.5;
+    octx.fillStyle=deep?'rgba(255,190,150,0.95)':'rgba(255,235,205,0.85)';
+    octx.fillText('Maya '+Math.floor(mayaAge())+' · missed '+fmtY(game.totalYears+game.roundYears)+' yrs',56,fs+14);
+    // dive number: top-right on a phone (clear of the window band),
+    // bottom-right on a laptop (clear of the wedge window)
+    octx.textAlign='right';
+    octx.font=`500 ${fs}px ui-monospace,monospace`;
+    octx.fillStyle='rgba(255,235,205,0.55)';
+    if(WIN.mode==='band')octx.fillText('dive '+game.round,viewW-12,fs+14);
+    else octx.fillText('dive '+game.round,viewW-12,viewH-14);
+    // how fast the years are running up there: the whole dare in one number
+    if(game.state==='fly'&&game.lastRate>1.15){
+      // on a phone this leaves the bottom to the air bar and sits under her window
+      const ry=WIN.mode==='band'?WIN.y+WIN.h+Math.max(22,fs*1.4):fs*2.8+12;
+      ctext('the years run ×'+(game.lastRate<10?game.lastRate.toFixed(1):Math.round(game.lastRate))+' up there',
+        ry,Math.max(16,viewH*0.019),600,
+        `rgba(255,${Math.floor(190-80*Math.min(1,game.lastRate/9))},140,${0.75+0.25*Math.sin(t*6)})`,true);
+    }
+  }
+  // the air bar: quiet while it is full, impossible to miss when it runs out
+  if(game.state==='fly'){
+    const frac=clamp(game.air/airMax(),0,1);
+    const low=frac<0.25;
+    if(low){
+      const pulse=0.5+0.5*Math.sin(t*7);
+      const vg=octx.createRadialGradient(viewW/2,viewH/2,Math.min(viewW,viewH)*0.32,viewW/2,viewH/2,Math.max(viewW,viewH)*0.72);
+      vg.addColorStop(0,'rgba(255,40,20,0)');
+      vg.addColorStop(1,`rgba(255,40,20,${0.10+0.13*pulse})`);
+      octx.fillStyle=vg;octx.fillRect(0,0,viewW,viewH);
+    }
+    const bw=Math.min(viewW*0.42,300),bx=(viewW-bw)/2;
+    const bh=low?(10+9*(0.5+0.5*Math.sin(t*7))):7;
+    const by=viewH-Math.max(34,viewH*0.05)-(low?6:0);
+    octx.fillStyle='rgba(255,210,140,0.20)';rr(bx,by,bw,bh,4);octx.fill();
+    octx.fillStyle=low?`rgba(255,${Math.floor(70+40*Math.sin(t*7))},50,0.98)`:'rgba(255,230,180,0.85)';
+    if(frac>0.01){rr(bx,by,bw*frac,bh,4);octx.fill();}
+    octx.textAlign='left';octx.font=`500 ${Math.max(14,fs*0.9)}px ui-monospace,monospace`;
+    octx.fillStyle=low?`rgba(255,120,90,${0.7+0.3*Math.sin(t*7)})`:'rgba(255,235,205,0.5)';
+    octx.fillText(low?'air — come home':'air',bx,by-8);
+  }
+  // the one line that says what to do next
+  octx.textAlign='center';
+  if(game.state==='dock'){
+    const left=Math.max(0,CFG.clampT-game.dockT);
+    ctext('the clamp opens in '+Math.ceil(left)+(game.round===1?', then you fall':''),
+      viewH-fs*2.6,Math.max(16,fs*1.15),500,`rgba(255,235,205,${0.55+0.3*Math.sin(t*3)})`);
+    if(game.round===1)ctext(IS_TOUCH?'touch and hold: climb · let go: fall':'hold SPACE or mouse: climb · let go: fall',
+      viewH-fs*1.2,fs,500,'rgba(255,235,205,0.65)');
+  }
+  if(game.state==='fly'){
+    const um2=umax2(p.r);
+    const danger=p.u<0&&um2>0&&p.u*p.u/um2>0.5;
+    let hint=null,col='255,235,205';
+    if(game.engineDead)hint='engine dead. only the fall is left.',col='255,120,90';
+    else if(danger)hint='too fast — climb. now.',col='255,120,90';
+    else if(game.air/airMax()<0.25)hint='the air is short. come home.',col='255,190,140';
+    else if(game.round===1&&game.flyT<7&&!game.pressed&&p.u<-0.03)hint='you are falling — hold to climb';
+    if(hint){
+      // never over the station's light
+      const hy=Math.min(viewH-fs*5.6,(game._winPos?game._winPos[1]:viewH)-34);
+      ctext(hint,hy,Math.max(16,fs*1.1),500,`rgba(${col},${0.6+0.35*Math.sin(t*5)})`,true);
+    }
+  }
+  // the line you would tell somebody
+  if(game.state==='home'){
+    const a=Math.min(1,game.homeT/0.25)*(game.homeT>1.9?Math.max(0,1-(game.homeT-1.9)/0.4):1);
+    const big=Math.max(22,viewH*0.05);
+    ctext(game.lastLine,viewH*0.30,big,600,`rgba(255,235,200,${a})`,true);
+    const subs=twoLines(game.lastSub);
+    const ss=Math.max(16,viewH*0.019);
+    for(let i=0;i<subs.length;i++)
+      ctext(subs[i],viewH*0.30+big*0.72+(i+0.5)*(ss*1.45),ss,500,`rgba(255,225,190,${a*0.85})`,true);
+    if(game.lastDur)ctext(game.lastDur,viewH*0.30+big*0.72+(subs.length+0.7)*(ss*1.45),Math.max(16,ss*0.92),500,`rgba(230,205,175,${a*0.7})`,true);
+  }
+  if(game.state==='card')drawCard(t,fs);
+  if(game.state==='end'){
+    const tot=game.totalYears;
+    const lh=Math.max(22,viewH*0.034);
+    // keep the words clear of her window: start below it
+    let ey=Math.max(viewH*0.14,(WIN.mode!=='none'?WIN.y+WIN.h+Math.max(26,viewH*0.04):0));
+    ctext('you went down and did not come back.',ey,Math.max(17,viewH*0.03),600,'rgba(255,235,205,0.92)',true);
+    const ml=twoLines('Maya waited by the window. She is '+Math.floor(mayaAge())+' now.');
+    const ss=Math.max(16,viewH*0.019);
+    ey+=lh*0.85;
+    for(let i=0;i<ml.length;i++){ctext(ml[i],ey,ss,500,'rgba(255,215,180,0.8)',true);ey+=ss*1.5;}
+    ctext(tot>=0.5?('in '+(game.roundsLog.length===1?'one dive':game.roundsLog.length+' dives')+' you missed '+fmtY(tot)+' years.')
+                  :'you never brought a year home.',
+      ey+lh*0.25,ss,500,'rgba(255,215,180,0.8)',true);
+    octx.textAlign='center';
+    octx.fillStyle=`rgba(255,235,205,${0.4+0.3*Math.sin(t*2.5)})`;
+    octx.font=`500 ${fs}px ui-monospace,monospace`;
+    octx.fillText('again',viewW/2,viewH*0.9);
+  }
+
+}
+// ---------------- HOW-TO CARD ----------------
+function rr(x,y,w,h,r){
+  octx.beginPath();
+  octx.moveTo(x+r,y);octx.arcTo(x+w,y,x+w,y+h,r);octx.arcTo(x+w,y+h,x,y+h,r);
+  octx.arcTo(x,y+h,x,y,r);octx.arcTo(x,y,x+w,y,r);octx.closePath();
+}
+function keycap(x,y,w,h,label,fs2){
+  rr(x,y,w,h,6);
+  octx.fillStyle='rgba(30,22,14,0.9)';octx.fill();
+  octx.strokeStyle='rgba(255,220,170,0.85)';octx.lineWidth=1.5;octx.stroke();
+  octx.fillStyle='rgba(255,235,205,0.95)';
+  octx.font=`600 ${fs2}px ui-monospace,monospace`;
+  octx.textAlign='center';
+  octx.fillText(label,x+w/2,y+h/2+fs2*0.36);
+}
+function drawCard(t,fs){
+  octx.globalCompositeOperation='source-over';
+  const cw=Math.min(viewW*0.92,540),ch=cardH();
+  const cx=(viewW-cw)/2,cy=(viewH-ch)/2;
+  octx.fillStyle='rgba(6,4,3,0.55)';
+  octx.fillRect(0,0,viewW,viewH);
+  rr(cx,cy,cw,ch,14);
+  octx.fillStyle='rgba(16,11,7,0.94)';octx.fill();
+  octx.strokeStyle='rgba(255,205,140,0.5)';octx.lineWidth=1.5;octx.stroke();
+  const cxm=viewW/2;
+  // card text never nearer than 18 px to the card's edge
+  const cardText=(txt,y,base,weight,color)=>{
+    let s=base;
+    octx.font=`${weight||500} ${s}px ui-monospace,monospace`;
+    const w=octx.measureText(txt).width;
+    if(w>cw-36)s=Math.max(14,Math.floor(s*(cw-36)/w));
+    octx.font=`${weight||500} ${s}px ui-monospace,monospace`;
+    octx.textAlign='center';
+    if(color)octx.fillStyle=color;
+    octx.fillText(txt,cxm,y);
+  };
+  let y=cy+Math.max(36,ch*0.10);
+  octx.textAlign='center';
+  octx.fillStyle='rgba(255,235,205,0.95)';
+  octx.font=`600 ${Math.max(19,ch*0.055)}px ui-monospace,monospace`;
+  octx.fillText('the deep years',cxm,y);
+  y+=Math.max(26,ch*0.08);
+  const fs1=Math.max(15,Math.min(17,ch*0.042));
+  cardText('Dive toward the hole,',y,fs1,500,'rgba(255,228,195,0.9)');
+  y+=fs1*1.5;
+  cardText('where the years run fast.',y,fs1,500,'rgba(255,228,195,0.9)');
+  y+=fs1*1.5;
+  cardText('Come back before the fall',y,fs1,500,'rgba(255,228,195,0.9)');
+  y+=fs1*1.5;
+  cardText('takes you. Maya waits above.',y,fs1,500,'rgba(255,228,195,0.9)');
+  y+=Math.max(26,ch*0.075);
+  octx.fillStyle='rgba(255,215,170,0.65)';
+  octx.font=`500 ${Math.max(14,fs1-1)}px ui-monospace,monospace`;
+  octx.fillText('how to play',cxm,y);
+  y+=Math.max(22,ch*0.055);
+  const fs2=Math.max(15,fs1);
+  if(IS_TOUCH){
+    cardText('touch and hold: climb',y,fs2,500,'rgba(255,235,205,0.92)');
+    y+=fs2*1.7;
+    cardText('let go: fall',y,fs2,500,'rgba(255,235,205,0.92)');
+    y+=fs2*1.7;
+    cardText('go too deep and you stay',y,Math.max(14,fs2-1),500,'rgba(255,215,170,0.75)');
+  }else{
+    const kh=Math.max(30,fs2*1.9),kwS=kh*3.4;
+    const row2w=kwS+16+110;
+    let x=cxm-row2w/2;
+    keycap(x,y,kwS,kh,'SPACE',fs2);
+    octx.font=`500 ${fs2}px ui-monospace,monospace`;
+    octx.fillStyle='rgba(255,235,205,0.92)';
+    octx.textAlign='left';
+    octx.fillText('hold: climb',x+kwS+16,y+kh/2+fs2*0.36);
+    y+=kh+Math.max(12,ch*0.03);
+    cardText('let go: fall · mouse works too',y+fs2*0.4,fs2,500,'rgba(255,235,205,0.92)');
+    y+=fs2*1.3;
+    cardText('go too deep and you stay',y+fs2*0.4,Math.max(14,fs2-1),500,'rgba(255,215,170,0.75)');
+  }
+  const b=startBtnRect();
+  octx.fillStyle='rgba(255,215,170,0.5)';
+  octx.font=`500 ${Math.max(14,fs*0.9)}px ui-monospace,monospace`;
+  octx.textAlign='center';
+  octx.fillText('? brings this card back',cxm,b.y-16);
+  const pulse=0.85+0.15*Math.sin(t*3);
+  rr(b.x,b.y,b.w,b.h,10);
+  octx.fillStyle=`rgba(255,205,130,${pulse})`;octx.fill();
+  octx.fillStyle='rgba(20,12,6,1)';
+  octx.font=`600 ${Math.max(17,fs*1.25)}px ui-monospace,monospace`;
+  octx.fillText(game.started?'back to the game':'start',b.x+b.w/2,b.y+b.h/2+Math.max(17,fs*1.25)*0.36);
+}
+
+// ---------------- SCRIPTED PLAYERS (the judges) ----------------
+// every policy uses only what a person has: the one button, and what is
+// on the screen (where the pod is, how fast it is sinking, the air bar,
+// the years counter). window.stepGame advances with no drawing.
+function makePolicy(name){
+  const P={name,press:false,leave:false,randT:0};
+  const S={ // per-policy nerve
+    idle:   {rH:0,   spd:0,   yrs:0,  rsrv:0},
+    timid:  {rH:2.8, spd:0.25,yrs:2.5,rsrv:1.8},
+    watcher:{rH:1.55,spd:0.5, yrs:9,  rsrv:1.25},
+    greedy: {rH:1.12,spd:0.97,yrs:24, rsrv:0.7},
+    random: {rH:0,   spd:0,   yrs:0,  rsrv:0},
+  }[name];
+  P.act=function(dt){
+    if(name==='idle'){game.pressed=false;return;}
+    if(name==='random'){
+      P.randT-=dt;
+      if(P.randT<=0){P.randT=0.1+Math.random()*0.2;if(Math.random()<0.5)P.press=!P.press;}
+      if(game.state!=='fly')P.press=false;
+      game.pressed=P.press;return;
+    }
+    if(game.state!=='fly'){game.pressed=false;P.leave=false;return;}
+    const p=game.pod;
+    const um2=umax2(p.r),umax=Math.sqrt(um2);
+    // climb estimate: rough pod-time to get home from here
+    const est=2.0*(CFG.r0-p.r)/Math.sqrt(thrust())+4;
+    if(!P.leave&&(game.roundYears>=S.yrs||game.air<est*S.rsrv))P.leave=true;
+    if(P.leave){game.pressed=true;return;}
+    // velocity target: never fall faster than the nerve fraction of what a
+    // full burn can still stop, and arrive at the floor slow.
+    let uDes;
+    if(p.r>S.rH)uDes=-Math.min(S.spd*umax,(p.r-S.rH)*1.5);
+    else uDes=0.03; // below the floor: climb back to it
+    game.pressed=(p.u<uDes);
+  };
+  return P;
+}
+function summarize(name,log,wall){
+  const r=(x,n)=>{const f=Math.pow(10,n||2);return Math.round(x*f)/f;};
+  const med=(a)=>{if(!a.length)return null;const s=a.slice().sort((x,y)=>x-y);return s.length%2?s[(s.length-1)/2]:(s[s.length/2-1]+s[s.length/2])/2;};
+  const surv=log.filter(l=>l.survived);
+  const reasons={};
+  for(const l of log)reasons[l.reason]=(reasons[l.reason]||0)+1;
+  return{
+    rounds:log.length,
+    lost:r(1-surv.length/Math.max(1,log.length),3),
+    reasons,
+    yearsPerRound:r(log.reduce((a,l)=>a+l.years,0)/Math.max(1,log.length),2),
+    yearsPerSurvived:surv.length?r(surv.reduce((a,l)=>a+l.years,0)/surv.length,2):0,
+    totalYears:r(log.reduce((a,l)=>a+l.years,0),1),
+    roundSecMedian:r(med(log.map(l=>l.dur)),1),
+    roundSecMax:r(Math.max.apply(null,log.map(l=>l.dur)),1),
+    minRmedian:r(med(log.map(l=>l.minR)),2),
+    firstReason:log.length?log[0].reason:null,
+    maxGapSec:r(game.maxGap,2),
+    msWall:wall,
+  };
+}
+window.runTest=function(players,rounds){
+  window.__headless=true;game.muted=true;
+  const out={};
+  for(const name of players){
+    const t0=Date.now();
+    game.maxGap=0;
+    const log=[];
+    let guard=0;
+    game.started=true;
+    resetRun();
+    const P=makePolicy(name);
+    while(log.length<(rounds||100)&&guard++<60*60*400){
+      P.act(1/60);
+      const before=game.roundsLog.length;
+      stepGame(1/60);
+      if(game.state==='end'){ // died: fresh run, keep counting rounds
+        resetRun();
+        P.leave=false;
+      }
+      if(game.roundsLog.length>before)log.push(game.roundsLog[game.roundsLog.length-1]);
+      if(game.state==='card')game.state='dock';
+    }
+    out[name]=summarize(name,log,Date.now()-t0);
+  }
+  console.log('TESTRESULT '+JSON.stringify(out));
+  return out;
+};
+
+// real-time bot for screenshots: #bot=watcher&speed=3
+const BOTM=(()=>{
+  const h=location.hash.match(/bot=(\w+)/); const sp=location.hash.match(/speed=([\d.]+)/);
+  return {bot:h?h[1]:null, speed:sp?parseFloat(sp[1]):1};
+})();
+let SPEED=1;
+function startBot(name,speed){
+  SPEED=speed||1;
+  const P=makePolicy(name);
+  game.muted=true;
+  game.started=true;resetRun();
+  setInterval(()=>{
+    if(game.state==='end'){resetRun();P.leave=false;}
+    P.act(0.05*SPEED);
+  },50);
+}
+window.__startBot=startBot;
+if(BOTM.bot)setTimeout(()=>startBot(BOTM.bot,BOTM.speed),400);
+
+window.__game=game;
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

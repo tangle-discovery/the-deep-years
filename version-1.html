@@ -1,0 +1,987 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no,viewport-fit=cover">
+<title>Event Horizon Pinball</title>
+<style>
+  html,body{margin:0;padding:0;height:100%;background:#000;overflow:hidden;touch-action:none;
+    -webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent}
+  canvas{position:fixed;inset:0;display:block}
+  #gl{width:100vw;height:100vh}
+  #ov{width:100vw;height:100vh}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<canvas id="ov"></canvas>
+<script>
+'use strict';
+/* ============================================================
+   EVENT HORIZON PINBALL
+   Pinball on a disc of light around a black hole.
+   Light: null geodesics of the Schwarzschild metric, u''=1.5u^2-u (rs=1).
+   Ball:  timelike geodesics, r''=-V'/2, V=(1-1/r)(1+L^2/r^2).
+   ============================================================ */
+
+// ---------------- tiny utils ----------------
+const clamp=(x,a,b)=>x<a?a:x>b?b:x;
+const TAU=Math.PI*2;
+
+// ---------------- CONFIG ----------------
+const CFG={
+  camTilt: 1.02,        // radians from disc normal
+  camD: 16.0,           // camera distance (rs)
+  fov: 0.62,
+  rimR: 6.97,           // outer wall of the table
+  ballR: 0.16,
+  flipPivotR: 4.6,      // flipper pivot radius
+  flipSpread: 0.60,     // flipper pivot azimuth offset from bottom (rad)
+  flipLen: 1.95,
+  timeScale: 12.0,      // rs/c units per real second
+  drag: 0.002,         // tiny table friction (per rs/c of proper time, on gamma)
+  maxBalls: 3,
+  rsSeconds: 0.5,       // display: 1 rs/c of time = this many shown seconds
+};
+
+// bumpers: part of the disc (drawn in the shader so they bend), kicked by the physics
+const BUMPERS=[
+  {x: 0.0,  y: 4.3,  r:0.34},
+  {x: 3.1,  y: 3.0,  r:0.34},
+  {x:-3.1,  y: 3.0,  r:0.34},
+  {x: 3.9,  y:-1.1,  r:0.34},
+  {x:-3.9,  y:-1.1,  r:0.34},
+];
+
+// ---------------- GL BACKGROUND ----------------
+const glc=document.getElementById('gl');
+const gl=glc.getContext('webgl2',{antialias:false,alpha:false,preserveDrawingBuffer:true})||glc.getContext('webgl',{antialias:false,alpha:false,preserveDrawingBuffer:true});
+const VERT=`attribute vec2 p;void main(){gl_Position=vec4(p,0.,1.);}`;
+const FRAG=`
+precision highp float;
+uniform vec2 res;
+uniform float time, tilt, camD, fov, steps, phiMax, dim, flash;
+uniform vec4 bump[5];      // x,y,radius,flash
+uniform vec2 shake;
+float hash(vec2 q){return fract(sin(dot(q,vec2(127.1,311.7)))*43758.5453);}
+float noise(vec2 q){
+  vec2 i=floor(q),f=fract(q);f=f*f*(3.-2.*f);
+  return mix(mix(hash(i),hash(i+vec2(1,0)),f.x),mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),f.x),f.y);
+}
+vec3 discColor(vec3 p,float r,float th){
+  float T=pow(2.0/r,0.75);
+  float om=14.0*pow(r,-1.5);
+  float a1=th-om*time;
+  float n=noise(vec2(r*7.0,a1*3.0))*0.6+noise(vec2(r*16.0+9.,a1*7.0+3.))*0.4;
+  n=0.45+0.55*n;
+  vec3 hot=vec3(1.25,1.10,0.86);
+  vec3 mid=vec3(1.05,0.72,0.34);
+  vec3 cool=vec3(0.55,0.16,0.05);
+  vec3 c=mix(cool,mid,smoothstep(0.05,0.45,T));
+  c=mix(c,hot,smoothstep(0.45,1.0,T));
+  float body=smoothstep(1.02,1.35,r)*(1.0-smoothstep(6.4,6.97,r));
+  float rim=smoothstep(6.66,6.90,r)*(1.0-smoothstep(6.90,7.14,r));
+  // dashed ring at r=3: the innermost steady orbit, painted on the table
+  float isco=smoothstep(0.05,0.02,abs(r-3.0))*(0.35+0.65*step(0.0,sin(th*18.0)));
+  float bright=body*(0.30+1.15*T)*n+rim*1.9+isco*0.9;
+  // bumper rings: painted on the disc
+  for(int i=0;i<5;i++){
+    vec2 d2=p.xy-bump[i].xy;
+    float dd=length(d2);
+    float ring=smoothstep(0.10,0.035,abs(dd-bump[i].z));
+    float fl=bump[i].w;
+    bright+=ring*(1.5+9.0*fl);
+    c=mix(c,vec3(1.3,1.15,0.8),clamp(ring*fl*2.0,0.0,0.8));
+  }
+  return c*bright;
+}
+void main(){
+  vec2 uv=(gl_FragCoord.xy*2.0-res)/res.y;
+  uv+=shake;
+  vec3 ro=camD*vec3(0.0,-sin(tilt),cos(tilt));
+  vec3 fw=-normalize(ro);
+  vec3 rt=normalize(cross(fw,vec3(0.,1.,0.)));
+  vec3 up2=cross(rt,fw);
+  vec3 d=normalize(fw+fov*(uv.x*rt+uv.y*up2));
+  vec3 e1=normalize(ro);
+  float de1=dot(d,e1);
+  vec3 e2=d-de1*e1;
+  float l2=length(e2);
+  if(l2<1e-6){gl_FragColor=vec4(0.,0.,0.,1.);return;}
+  e2/=l2;
+  float r0=length(ro);
+  float u=1.0/r0;
+  float up=-de1/(r0*l2);
+  float h=phiMax/steps;
+  vec3 col=vec3(0.0);
+  vec3 prevp=ro;
+  float prevr=r0, prevphi=0.0, prevup=up, prevu=u;
+  int hits=0;
+  for(int i=0;i<220;i++){
+    if(float(i)>=steps)break;
+    float uph=up+0.5*h*(1.5*u*u-u);
+    float uh=u+0.5*h*up;
+    float un=u+h*uph;
+    float upn=up+h*(1.5*uh*uh-uh);
+    float phi=float(i+1)*h;
+    if(un>1.0)break;                        // captured by the hole
+    if(upn<0.0&&un<0.35/camD)break;         // escaped to the sky
+    float r=1.0/un;
+    float cp=cos(phi),sp=sin(phi);
+    vec3 p=r*(cp*e1+sp*e2);
+    if(p.z*prevp.z<0.0&&hits<2){
+      float w=prevp.z/(prevp.z-p.z);
+      vec3 pc=mix(prevp,p,w);
+      float rc=length(pc.xy);               // disc plane z=0: radius from axis
+      float phic=mix(prevphi,phi,w);
+      float upc=mix(prevup,upn,w);
+      if(rc>1.0&&rc<7.2){
+        float th=atan(pc.y,pc.x);
+        vec3 base=discColor(pc,rc,th);
+        float fr=1.0-1.0/rc;
+        float uc2=1.0/rc;
+        float kr=(-upc/(uc2*uc2))/sqrt(fr);
+        float kp=rc;
+        vec3 er=cos(phic)*e1+sin(phic)*e2;
+        vec3 ep=-sin(phic)*e1+cos(phic)*e2;
+        vec3 wdir=normalize(kr*er+kp*ep);
+        vec3 vv=normalize(cross(vec3(0.,0.,1.),vec3(pc.xy,0.)));
+        float beta2=min(0.5/(rc-1.0),0.95);
+        float gam=1.0/sqrt(1.0-beta2);
+        float cpsi=dot(wdir,vv);
+        float g=sqrt(fr)/(gam*(1.0+sqrt(beta2)*cpsi));
+        float I=min(g*g*g,6.0);
+        vec3 c=base*I;
+        float lum=base.r+base.g+base.b;
+        c=mix(c,vec3(0.45,0.62,1.0)*lum*0.42*I,clamp((g-1.0)*1.5,0.0,0.7));
+        c=mix(c,vec3(1.0,0.22,0.07)*lum*0.42*I,clamp(1.0/g-1.0,0.0,0.8));
+        col+=c*((hits==0)?1.0:0.55);
+        hits++;
+      }
+    }
+    prevp=p;prevr=r;prevphi=phi;prevup=upn;
+    u=un;up=upn;
+  }
+  col*=dim;
+  col+=flash*vec3(0.9,0.8,0.6)*0.15;
+  col=1.0-exp(-col*1.7);
+  col=pow(col,vec3(0.85));
+  gl_FragColor=vec4(col,1.0);
+}`;
+
+let GL={};
+function sh(t,s){const o=gl.createShader(t);gl.shaderSource(o,s);gl.compileShader(o);
+  if(!gl.getShaderParameter(o,gl.COMPILE_STATUS))console.error(gl.getShaderInfoLog(o));return o;}
+(function initGL(){
+  const pr=gl.createProgram();
+  gl.attachShader(pr,sh(gl.VERTEX_SHADER,VERT));
+  gl.attachShader(pr,sh(gl.FRAGMENT_SHADER,FRAG));
+  gl.linkProgram(pr);gl.useProgram(pr);
+  const buf=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,buf);
+  gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),gl.STATIC_DRAW);
+  const loc=gl.getAttribLocation(pr,'p');gl.enableVertexAttribArray(loc);
+  gl.vertexAttribPointer(loc,2,gl.FLOAT,false,0,0);
+  GL.pr=pr;
+  for(const n of ['res','time','tilt','camD','fov','steps','phiMax','dim','flash','shake','bump'])
+    GL[n]=gl.getUniformLocation(pr,n);
+})();
+
+// render scale / quality auto-tuning
+let renderScale=0.62, stepCount=110, phiMax=9.5;
+let bumpArr=new Float32Array(20);
+function drawGL(t){
+  const w=Math.max(2,Math.floor(innerWidth*renderScale)),h=Math.max(2,Math.floor(innerHeight*renderScale));
+  if(glc.width!==w||glc.height!==h){glc.width=w;glc.height=h;gl.viewport(0,0,w,h);}
+  gl.uniform2f(GL.res,w,h);
+  gl.uniform1f(GL.time,t);
+  gl.uniform1f(GL.tilt,CFG.camTilt);
+  gl.uniform1f(GL.camD,CFG.camD);
+  gl.uniform1f(GL.fov,CFG.fov);
+  gl.uniform1f(GL.steps,stepCount);
+  gl.uniform1f(GL.phiMax,phiMax);
+  gl.uniform1f(GL.dim,game.dim);
+  gl.uniform1f(GL.flash,game.flash);
+  gl.uniform2f(GL.shake,game.shakeX,game.shakeY);
+  for(let i=0;i<5;i++){
+    bumpArr[i*4]=BUMPERS[i].x;bumpArr[i*4+1]=BUMPERS[i].y;
+    bumpArr[i*4+2]=BUMPERS[i].r;bumpArr[i*4+3]=BUMPERS[i].flash||0;
+  }
+  gl.uniform4fv(GL.bump,bumpArr);
+  gl.drawArrays(gl.TRIANGLES,0,3);
+}
+
+// ---------------- CPU LENS (forward projection through the metric) ----------------
+// camera basis (must match shader)
+let CAM={};
+function buildCam(){
+  const i=CFG.camTilt,D=CFG.camD;
+  const ro=[0,-D*Math.sin(i),D*Math.cos(i)];
+  const rl=Math.hypot(...ro);
+  const fw=ro.map(v=>-v/rl);
+  let rt=[fw[1]*0-fw[2]*1,0,fw[0]*1-0]; rt=[-fw[2],0,fw[0]]; // cross(fw,(0,1,0))=(-fz,0,fx)... verify: (fy*0-fz*1, fz*0-fx*0, fx*1-fy*0)=(-fz,0,fx)
+  const tl=Math.hypot(...rt);rt=rt.map(v=>v/tl);
+  const up=[rt[1]*fw[2]-rt[2]*fw[1],rt[2]*fw[0]-rt[0]*fw[2],rt[0]*fw[1]-rt[1]*fw[0]];
+  CAM={ro,rl,fw,rt,up,D};
+  CAM.e1=ro.map(v=>v/rl);
+  // critical u' (capture boundary), found once by bisection
+  let lo=0.05,hi=0.9;
+  for(let k=0;k<48;k++){const mid=(lo+hi)/2; if(shootPhi(mid).captured)hi=mid;else lo=mid;}
+  CAM.ucrit=hi;
+}
+buildCam();
+
+// capture test for calibrating the critical slope
+function shootPhi(up0){
+  const h=0.045;
+  let u=1/CAM.rl,up=up0;
+  for(let i=0;i<900;i++){
+    const uph=up+0.5*h*(1.5*u*u-u);
+    const uh=u+0.5*h*up;
+    const un=u+h*uph;
+    const upn=up+h*(1.5*uh*uh-uh);
+    if(un>1.0)return{captured:true};
+    if(upn<0&&un<0.35/CAM.D)return{captured:false};
+    u=un;up=upn;
+  }
+  return{captured:false};
+}
+// collect every crossing of radius 1/uT along the ray (both legs), in phi order
+function shootCrossings(up0,uT){
+  const h=0.06;
+  let u=1/CAM.rl,up=up0,phi=0;
+  const out=[];
+  for(let i=0;i<400&&phi<9.5;i++){
+    const uph=up+0.5*h*(1.5*u*u-u);
+    const uh=u+0.5*h*up;
+    const un=u+h*uph;
+    const upn=up+h*(1.5*uh*uh-uh);
+    phi+=h;
+    if(un>1.0)break;
+    if((u-uT)*(un-uT)<0){
+      out.push(phi-h+h*(uT-u)/(un-u));
+      if(out.length>=3)break;
+    }
+    if(upn<0&&un<0.35/CAM.D)break;
+    u=un;up=upn;
+  }
+  return out;
+}
+function nearestErr(up,uT,target){
+  const cr=shootCrossings(up,uT);
+  let be=null;
+  for(const c of cr){const e=c-target;if(be===null||Math.abs(e)<Math.abs(be))be=e;}
+  return be;
+}
+function solveUp(uT,target,cacheVal){
+  const cand=[];
+  if(cacheVal!=null)for(const k of[0.9,0.96,0.985,1,1.015,1.04,1.1])cand.push(cacheVal*k);
+  for(let i=1;i<=14;i++)cand.push(CAM.ucrit*i/15);
+  for(const k of[0.9,0.98,0.995,0.999,0.9999])cand.push(CAM.ucrit*k); // deep-fall solutions hug ucrit
+  let bu=null,be=null;
+  for(const u of cand){const e=nearestErr(u,uT,target);if(e!==null&&(be===null||Math.abs(e)<Math.abs(be))){be=e;bu=u;}}
+  if(bu===null)return null;
+  let u2=bu,e2=be,u1=bu*0.99,e1=nearestErr(u1,uT,target);
+  if(e1===null){u1=u2;e1=e2;u2=bu*1.01;e2=nearestErr(u2,uT,target);}
+  for(let k=0;k<6;k++){
+    if(e2===null)return bu;
+    if(Math.abs(e2)<3e-3)return u2;
+    const un=u2-e2*(u2-u1)/((e2-e1)||1e-9);
+    if(!(un>0&&un<CAM.ucrit))return u2;
+    u1=u2;e1=e2;u2=un;e2=nearestErr(u2,uT,target);
+  }
+  return (e2!==null&&Math.abs(e2)<0.02)?u2:bu;
+}
+
+// project a disc-plane point (x,y) to screen. returns {p:[sx,sy]|null, s:[sx,sy]|null}
+// screen coords: device-independent, y down, origin top-left of a W x H view
+function lensProject(x,y,W,H,cache){
+  const m=Math.hypot(x,y);
+  if(m<1e-6)return{p:[W/2,H/2],s:null};
+  // angle between camera vector and target
+  const e1=CAM.e1;
+  const dot=(x*e1[0]+y*e1[1])/m; // z=0 plane, e1 has z too but target z=0
+  const Theta=Math.acos(clamp(dot,-1,1));
+  // plane basis toward target
+  let e2p=[x/m - dot*e1[0], y/m - dot*e1[1], 0 - dot*e1[2]];
+  const el=Math.hypot(...e2p);e2p=e2p.map(v=>v/el);
+  const uT=1/m;
+  const out={p:null,s:null};
+  for(const [target,sign,slot,key] of [[Theta,1,'p','upP'],[TAU-Theta,-1,'s','upS']]){
+    if(target>phiMax+0.4)continue;
+    let best=solveUp(uT,target,cache?cache[key]:null);
+    if(best===null)best=CAM.ucrit*0.9999; // unsolved: a distant watcher sees it hang at the shadow's edge
+    if(cache)cache[key]=best;
+    // apparent direction at camera for slope up0=best (unit scale: d=-up*r0*e1 + sign*e2p)
+    const r0=CAM.rl;
+    let d=[-best*r0*e1[0]+sign*e2p[0],-best*r0*e1[1]+sign*e2p[1],-best*r0*e1[2]+sign*e2p[2]];
+    const dl=Math.hypot(...d);d=d.map(v=>v/dl);
+    const z=d[0]*CAM.fw[0]+d[1]*CAM.fw[1]+d[2]*CAM.fw[2];
+    if(z<0.05)continue;
+    const sx=(d[0]*CAM.rt[0]+d[1]*CAM.rt[1]+d[2]*CAM.rt[2])/z/CFG.fov;
+    const sy=(d[0]*CAM.up[0]+d[1]*CAM.up[1]+d[2]*CAM.up[2])/z/CFG.fov;
+    out[slot]=[W/2+sx*H/2,H/2-sy*H/2];
+  }
+  return out;
+}
+
+// ---------------- BALL PHYSICS (timelike geodesics) ----------------
+// state: r, pr (dr/dtau), phi, plus constants E,L; clocks tau,t
+function makeBall(r0,phi0,vr,vt){ // vr,vt: local static-frame velocities
+  const f=1-1/r0;
+  const v2=vr*vr+vt*vt, gam=1/Math.sqrt(1-Math.min(v2,0.98));
+  const E=gam*Math.sqrt(f), L=r0*gam*vt;
+  return {r:r0,phi:phi0,pr:gam*vr*Math.sqrt(f),E,L,t:0,tau:0,
+          minR:r0,whipArmed:false,whipped:false,windPhi:0,windOK:true,hums:0};
+}
+function ballLocalVel(b){
+  const f=1-1/b.r;
+  const gam=b.E/Math.sqrt(f);
+  const vt=b.L/(b.r*gam);
+  const vr=b.pr/(gam*Math.sqrt(f));
+  return[vr,vt];
+}
+function setBallLocalVel(b,vr,vt){
+  const f=1-1/b.r;
+  let v2=vr*vr+vt*vt;
+  if(v2>0.72){const s=Math.sqrt(0.72/v2);vr*=s;vt*=s;v2=0.72;}
+  const gam=1/Math.sqrt(1-v2);
+  b.E=gam*Math.sqrt(f);
+  b.L=b.r*gam*vt;
+  b.pr=gam*vr*Math.sqrt(f);
+}
+function ballXY(b){return[b.r*Math.cos(b.phi),b.r*Math.sin(b.phi)];}
+
+// advance ball by dT coordinate-time; returns events
+function stepBall(b,dT){
+  const h=0.035;
+  let remain=dT;
+  const ev=[];
+  let guard=0;
+  const L=b.L,E=b.E;
+  while(remain>1e-9&&guard++<4000){
+    // choose tau step so that dt = E/f * dtau <= h*2
+    const f=1-1/b.r;
+    const dtdtau=E/f;
+    let dtau=Math.min(h, Math.max(0.004, remain/Math.max(dtdtau,1e-9)));
+    // if near-horizon and dt per tau huge, the fall is effectively frozen: finish quickly
+    const dV=(r)=> (1/(r*r))*(1+L*L/(r*r)) - (1-1/r)*2*L*L/(r*r*r);
+    const r0=b.r,p0=b.pr;
+    const k1r=p0,              k1p=-0.5*dV(r0);
+    const k2r=p0+0.5*dtau*k1p, k2p=-0.5*dV(r0+0.5*dtau*k1r);
+    const k3r=p0+0.5*dtau*k2p, k3p=-0.5*dV(r0+0.5*dtau*k2r);
+    const k4r=p0+dtau*k3p,     k4p=-0.5*dV(r0+dtau*k3r);
+    b.r +=dtau/6*(k1r+2*k2r+2*k3r+k4r);
+    b.pr+=dtau/6*(k1p+2*k2p+2*k3p+k4p);
+    b.phi+=dtau*L/(b.r*b.r);
+    const dtc=dtau*E/(1-1/b.r);
+    b.t+=dtc; b.tau+=dtau; remain-=dtc;
+    if(b.r<b.minR)b.minR=b.r;
+    // capture / near-horizon freeze
+    if(b.r<1.06){ev.push(['horizon']);break;}
+    // skill: wind counter at ISCO band
+    // (handled in game loop using phi deltas)
+    if(b.r>40){ev.push(['escaped']);break;}
+  }
+  return ev;
+}
+
+// ---------------- GAME STATE ----------------
+const game={
+  state:'attract',   // attract | launch | play | lost | end
+  ball:null,
+  ballsLeft:CFG.maxBalls,
+  embers:[],         // {x,y,screen,sx2, younger, tau}
+  bankYounger:0,     // accumulated t-tau (rs/c)
+  popups:[],         // {x,y,txt,age}
+  flips:{L:{ang:0,pressed:false},R:{ang:0,pressed:false}},
+  charge:0,charging:false,idleT:0,
+  dim:1,flash:0,shakeX:0,shakeY:0,shake:0,
+  slings:{n:0}, ballN:0,
+  lastYounger:0,
+  muted:false, started:false,
+  iscoPhi:0, iscoGood:true,
+};
+function resetGame(){
+  game.embers=[];game.bankYounger=0;game.ballsLeft=CFG.maxBalls;game.ballN=0;
+  game.dim=1;game.popups=[];game.state='launch';game.charge=0;game.idleT=0;
+}
+function spawnBall(){
+  game.ballN++;
+  const b=makeBall(6.55,-Math.PI/2+0.85,0,0); // sits at rim, lower right
+  b.parked=true;b.lensCache={};b.trail=[];
+  game.ball=b;game.state='launch';game.charge=0;game.idleT=0;
+  game.iscoPhi=0;game.iscoGood=true;
+}
+function launchBall(power){
+  const b=game.ball;if(!b)return;
+  // tangential launch, counterclockwise
+  const vt=0.24+0.30*power;
+  setBallLocalVel(b,-0.02,vt);
+  b.parked=false;game.state='play';
+  SFX.launch(power);
+}
+function loseBall(){
+  const b=game.ball;
+  const younger=b.youngerFrozen!=null?b.youngerFrozen:b.t-b.tau;
+  game.bankYounger+=younger;
+  game.lastYounger=younger;
+  const[x,y]=ballXY(b);
+  const ember={x:x*1.005/b.r,y:y*1.005/b.r,younger:younger,screen:game.lastBallScreen?game.lastBallScreen.slice():null,age:0,cache:b.lensCache||{}};
+  // freeze its apparent position now (it hangs there)
+  ember.screen=ember.screen||lensProject(ember.x,ember.y,viewW,viewH,ember.cache).p;
+  game.embers.push(ember);
+  game.ball=null;game.ballsLeft--;
+  SFX.fallSilent();
+  game.state='lost';game.lostT=0;
+}
+
+// ---------------- INPUT ----------------
+const ov=document.getElementById('ov');
+const octx=ov.getContext('2d');
+let viewW=0,viewH=0,dpr=1;
+function resize(){
+  dpr=Math.min(devicePixelRatio||1,2);
+  viewW=innerWidth;viewH=innerHeight;
+  ov.width=viewW*dpr;ov.height=viewH*dpr;
+  octx.setTransform(dpr,0,0,dpr,0,0);
+  // camera per aspect: portrait -> look more from above so the disc reads
+  const a=viewW/viewH;
+  CFG.camTilt=a<0.8?1.14:a<1.2?1.08:1.00;
+  CFG.fov=a<1?0.48/a:0.48;
+  CFG.camD=16.0;
+  buildCam();
+  // embers keep hanging where they were seen (scale their frozen screen spots)
+  if(game&&game.embers&&resize._ow){
+    for(const e of game.embers)if(e.screen)e.screen=[e.screen[0]*viewW/resize._ow,e.screen[1]*viewH/resize._oh];
+  }
+  resize._ow=viewW;resize._oh=viewH;
+}
+addEventListener('resize',resize);resize();
+try{parent.postMessage({type:'disco-resize',height:Math.min(900,Math.max(500,Math.round(innerHeight)))},'*');}catch(e){}
+
+function press(side){game.flips[side].pressed=true;SFX.flip(side);}
+function release(side){game.flips[side].pressed=false;}
+const pointers={};
+function onDown(x,y,id){
+  SFX.unlock();SFX.resume();
+  if(!game.started){game.started=true;resetGame();spawnBall();return;}
+  if(game.state==='end'){resetGame();spawnBall();return;}
+  pointers[id]={x,y};
+  if(game.state==='launch'){game.charging=true;}
+  if(x<viewW*0.28)press('L');
+  else if(x>viewW*0.72)press('R');
+  else if(game.state!=='launch'){ // middle: flip nearest? flip both feels wrong; flip by y? use both gentle
+    // middle taps flip both (clumsy players still get action)
+    press('L');press('R');setTimeout(()=>{release('L');release('R');},140);
+  }
+}
+function onUp(x,y,id){
+  delete pointers[id];
+  if(game.state==='launch'&&game.charging){launchBall(clamp(game.charge,0.25,1));game.charging=false;}
+  release('L');release('R');
+}
+ov.addEventListener('pointerdown',e=>{e.preventDefault();onDown(e.clientX,e.clientY,e.pointerId);});
+ov.addEventListener('pointerup',e=>{e.preventDefault();onUp(e.clientX,e.clientY,e.pointerId);});
+ov.addEventListener('pointercancel',e=>{onUp(e.clientX,e.clientY,e.pointerId);});
+addEventListener('keydown',e=>{
+  if(e.repeat)return;
+  SFX.unlock();
+  if(!game.started){game.started=true;resetGame();spawnBall();return;}
+  if(e.key==='ArrowLeft'||e.key==='z'||e.key==='Z')press('L');
+  if(e.key==='ArrowRight'||e.key==='/'||e.key==='.')press('R');
+  if(e.key===' '||e.key==='ArrowDown'){if(game.state==='launch')game.charging=true;}
+  if(e.key==='m'||e.key==='M')game.muted=!game.muted;
+  if(game.state==='end'&&(e.key===' '||e.key==='Enter')){resetGame();spawnBall();}
+});
+addEventListener('keyup',e=>{
+  if(e.key==='ArrowLeft'||e.key==='z'||e.key==='Z')release('L');
+  if(e.key==='ArrowRight'||e.key==='/'||e.key==='.')release('R');
+  if((e.key===' '||e.key==='ArrowDown')&&game.state==='launch'&&game.charging){
+    launchBall(clamp(game.charge,0.25,1));game.charging=false;
+  }
+});
+
+// ---------------- AUDIO ----------------
+const SFX=(()=>{
+  let ac=null,master=null,rumbleG=null,humOsc=null,humG=null,muted=false;
+  function unlock(){
+    if(ac)return;
+    try{
+      ac=new(window.AudioContext||window.webkitAudioContext)();
+      master=ac.createGain();master.gain.value=0.9;master.connect(ac.destination);
+      // deep room: brown noise through lowpass
+      const len=ac.sampleRate*2,buf=ac.createBuffer(1,len,ac.sampleRate),d=buf.getChannelData(0);
+      let last=0;for(let i=0;i<len;i++){const w=Math.random()*2-1;last=(last+0.02*w)/1.02;d[i]=last*3.2;}
+      const src=ac.createBufferSource();src.buffer=buf;src.loop=true;
+      const lp=ac.createBiquadFilter();lp.type='lowpass';lp.frequency.value=90;
+      rumbleG=ac.createGain();rumbleG.gain.value=0.16;
+      src.connect(lp);lp.connect(rumbleG);rumbleG.connect(master);src.start();
+      const lfo=ac.createOscillator(),lg=ac.createGain();
+      lfo.frequency.value=0.11;lg.gain.value=0.05;lfo.connect(lg);lg.connect(rumbleG.gain);lfo.start();
+      const sub=ac.createOscillator(),sg=ac.createGain();
+      sub.frequency.value=36;sg.gain.value=0.05;sub.connect(sg);sg.connect(master);sub.start();
+    }catch(e){ac=null;}
+  }
+  function env(g,t0,a,peak,dec){
+    g.gain.setValueAtTime(0.0001,t0);g.gain.linearRampToValueAtTime(peak,t0+a);
+    g.gain.exponentialRampToValueAtTime(0.0001,t0+a+dec);
+  }
+  function burst(t0,f0,f1,dur,peak,type){
+    if(!ac||game.muted)return;
+    const len=ac.sampleRate*0.2,buf=ac.createBuffer(1,len,ac.sampleRate),d=buf.getChannelData(0);
+    for(let i=0;i<len;i++)d[i]=Math.random()*2-1;
+    const s=ac.createBufferSource();s.buffer=buf;
+    const bp=ac.createBiquadFilter();bp.type=type||'bandpass';
+    bp.frequency.setValueAtTime(f0,t0);bp.frequency.exponentialRampToValueAtTime(f1,t0+dur);bp.Q.value=1.2;
+    const g=ac.createGain();env(g,t0,0.004,peak,dur);
+    s.connect(bp);bp.connect(g);g.connect(master);s.start(t0);s.stop(t0+dur+0.1);
+  }
+  function tone(t0,f0,f1,dur,peak,type){
+    if(!ac||game.muted)return;
+    const o=ac.createOscillator();o.type=type||'sine';
+    o.frequency.setValueAtTime(f0,t0);o.frequency.exponentialRampToValueAtTime(Math.max(f1,1),t0+dur);
+    const g=ac.createGain();env(g,t0,0.005,peak,dur);
+    o.connect(g);g.connect(master);o.start(t0);o.stop(t0+dur+0.1);
+  }
+  return{
+    unlock,
+    resume(){if(ac&&ac.state==='suspended')ac.resume();},
+    flip(side){if(!ac||game.muted)return;const t=ac.currentTime;
+      burst(t,900,300,0.07,0.5);tone(t,85,55,0.09,0.5,'triangle');},
+    bumper(k){if(!ac||game.muted)return;const t=ac.currentTime;
+      tone(t,420+80*k,190,0.16,0.4,'square');burst(t,2400,900,0.05,0.18);},
+    rim(){if(!ac||game.muted)return;const t=ac.currentTime;tone(t,140,90,0.08,0.25,'triangle');},
+    launch(p){if(!ac||game.muted)return;const t=ac.currentTime;
+      tone(t,120,420+300*p,0.35,0.3,'sawtooth');burst(t,500,1800,0.2,0.15);},
+    whip(){if(!ac||game.muted)return;const t=ac.currentTime;
+      tone(t,300,1400,0.5,0.35,'sine');tone(t+0.1,600,2400,0.5,0.2,'sine');},
+    isco(){if(!ac||game.muted)return;const t=ac.currentTime;
+      [523,659,784,1046].forEach((f,i)=>tone(t+i*0.09,f,f,0.22,0.3,'triangle'));},
+    fallSilent(){if(!ac||game.muted)return;const t=ac.currentTime;
+      tone(t,260,30,2.4,0.4,'sine');tone(t,70,24,2.8,0.5,'triangle');burst(t,300,60,2.0,0.2,'lowpass');},
+    // continuous ball hum; pitch bends with redshift
+    hum(f,redshift,speed){
+      if(!ac||game.muted){if(humG)humG.gain.value=0;return;}
+      if(!humOsc){
+        humOsc=ac.createOscillator();humOsc.type='sine';
+        humG=ac.createGain();humG.gain.value=0;humOsc.connect(humG);humG.connect(master);humOsc.start();
+      }
+      const fq=110*redshift*(1+0.4*speed)+40;
+      humOsc.frequency.setTargetAtTime(fq,ac.currentTime,0.05);
+      humG.gain.setTargetAtTime(clamp(0.05+0.1*speed,0,0.16)*(game.state==='play'?1:0),ac.currentTime,0.08);
+    }
+  };
+})();
+
+// ---------------- GAME LOGIC ----------------
+// flippers: rest tip points inward toward the hole (drain gap between tips);
+// pressing sweeps the tip down-out, cracking the ball away from the hole.
+const FL={L:{px:-3.05,py:-4.32,tx:-1.10,ty:-3.66,rot:-0.85},
+          R:{px: 3.05,py:-4.32,tx: 1.10,ty:-3.66,rot: 0.85}};
+function flipperSegment(side,angOverride){
+  const F=FL[side],a=(angOverride!=null?angOverride:game.flips[side].ang)*F.rot;
+  const dx=F.tx-F.px,dy=F.ty-F.py,c=Math.cos(a),s=Math.sin(a);
+  return[F.px,F.py,F.px+dx*c-dy*s,F.py+dx*s+dy*c];
+}
+function updateFlips(dt){
+  for(const sd of['L','R']){
+    const f=game.flips[sd],target=f.pressed?1:0,spd=f.pressed?14:8;
+    f.prev=f.ang;
+    f.ang+=clamp(target-f.ang,-spd*dt,spd*dt);
+  }
+}
+function flipperCollideAt(b,sd,ang,swinging){
+  const[px,py,tx,ty]=flipperSegment(sd,ang);
+  const[bx,by]=ballXY(b);
+  const dx=tx-px,dy=ty-py,len2=dx*dx+dy*dy;
+  const u=clamp(((bx-px)*dx+(by-py)*dy)/len2,0,1);
+  const cx=px+u*dx,cy=py+u*dy;
+  const ox=bx-cx,oy=by-cy,dist=Math.hypot(ox,oy);
+  const rad=(swinging?0.30:0.24)+CFG.ballR;
+  if(dist<rad&&dist>1e-6){
+    const nx=ox/dist,ny=oy/dist;
+    let[vr,vt]=ballLocalVel(b);
+    const c=Math.cos(b.phi),s=Math.sin(b.phi);
+    let vx=vr*c-vt*s, vy=vr*s+vt*c;
+    const vn=vx*nx+vy*ny;
+    if(vn<0||swinging){
+      const rest=swinging?1.7:0.72;
+      vx-=rest*vn*nx; vy-=rest*vn*ny;
+      if(swinging){
+        const rot=FL[sd].rot;
+        let kx=rot<0?dy:-dx, ky=rot<0?-dx:dy;
+        const kl=Math.hypot(kx,ky);kx/=kl;ky/=kl;
+        const kick=0.5+0.3*u;
+        vx+=kx*kick;vy+=ky*kick;SFX.flip(sd);game.shake=Math.min(game.shake+0.4,1);
+      }
+      setBallLocalVel(b,vx*c+vy*s,-vx*s+vy*c);
+      const push=(rad-dist)+0.01;
+      const nr=b.r+push*((c*nx+s*ny));
+      b.r=clamp(nr,1.05,CFG.rimR-0.05);
+      b.phi+=push*((-s*nx+c*ny))/b.r;
+      return true;
+    }
+  }
+  return false;
+}
+function flipperCollide(b){
+  for(const sd of['L','R']){
+    const f=game.flips[sd];
+    const swing=f.pressed&&f.ang<0.99;
+    const a0=f.prev!=null?f.prev:f.ang;
+    if(Math.abs(f.ang-a0)>0.02){
+      // sweep the swing so fast flips can't pass through the ball
+      for(let k=1;k<=6;k++){
+        const a=a0+(f.ang-a0)*k/6;
+        if(flipperCollideAt(b,sd,a,swing))break;
+      }
+    }else{
+      flipperCollideAt(b,sd,f.ang,swing);
+    }
+  }
+}
+function bumperCollide(b){
+  const[bx,by]=ballXY(b);
+  for(let i=0;i<BUMPERS.length;i++){
+    const B=BUMPERS[i];
+    const dx=bx-B.x,dy=by-B.y,d=Math.hypot(dx,dy);
+    if(d<B.r+CFG.ballR&&d>1e-6){
+      const nx=dx/d,ny=dy/d;
+      let[vr,vt]=ballLocalVel(b);
+      const c=Math.cos(b.phi),s=Math.sin(b.phi);
+      let vx=vr*c-vt*s,vy=vr*s+vt*c;
+      const vn=vx*nx+vy*ny;
+      if(vn<0){
+        vx-=1.9*vn*nx;vy-=1.9*vn*ny;
+        vx+=nx*0.10;vy+=ny*0.10; // kick
+        setBallLocalVel(b,vx*c+vy*s,-vx*s+vy*c);
+        B.flash=1;SFX.bumper(i);game.shake=Math.min(game.shake+0.55,1.2);
+        popup(B.x,B.y,'+1');
+        game.bankYounger+=0.25; // a bumper steals a little of your time difference? no: award score
+      }
+    }
+  }
+}
+function rimCollide(b){
+  if(b.r>CFG.rimR-CFG.ballR){
+    let[vr,vt]=ballLocalVel(b);
+    if(vr>0){vr=-vr*0.82;vt*=0.97;setBallLocalVel(b,vr,vt);SFX.rim();}
+    b.r=CFG.rimR-CFG.ballR;
+  }
+}
+function popup(x,y,txt){game.popups.push({x,y,txt,age:0});}
+
+function fmtClock(t){ // t in rs/c -> "M:SS"
+  const s=t*CFG.rsSeconds;
+  const m=Math.floor(s/60),ss=Math.floor(s%60);
+  return m+':'+String(ss).padStart(2,'0');
+}
+
+// ---------------- MAIN LOOP ----------------
+let lastT=0,fpsAcc=0,fpsN=0,fpsT=0;
+function frame(ms){
+  const t=ms*0.001;
+  let dt=Math.min(0.05,lastT?t-lastT:0.016)*SPEED;lastT=t;
+  // fps adapt
+  fpsAcc+=dt;fpsN++;fpsT+=dt;
+  if(fpsT>2){
+    const fps=fpsN/fpsAcc;fpsAcc=0;fpsN=0;fpsT=0;
+    if(fps<42&&renderScale>0.34){renderScale*=0.85;stepCount=Math.max(48,stepCount-20);}
+    else if(fps>57&&renderScale<0.75){renderScale*=1.06;stepCount=Math.min(130,stepCount+8);}
+    window.__fps=fps;
+  }
+
+  updateFlips(dt);
+  game.flash*=Math.pow(0.02,dt);
+  game.shake*=Math.pow(0.005,dt);
+  game.shakeX=(Math.random()-0.5)*0.012*game.shake;
+  game.shakeY=(Math.random()-0.5)*0.012*game.shake;
+  for(const B of BUMPERS)B.flash=(B.flash||0)*Math.pow(0.02,dt);
+  for(const p of game.popups)p.age+=dt;
+  game.popups=game.popups.filter(p=>p.age<1.2);
+
+  const b=game.ball;
+  if(game.state==='launch'){
+    game.idleT+=dt;
+    if(game.charging)game.charge=Math.min(1,game.charge+dt*0.8);
+    // never a dead end: auto-launch when idle, or when a held charge is full
+    if(game.idleT>6&&(!game.charging||game.charge>=1||game.idleT>12)){launchBall(clamp(game.charge,0.55,1));game.charging=false;}
+  }
+  if(game.state==='play'&&b&&!b.parked){
+    const dT=dt*CFG.timeScale;
+    // slight table friction so passive orbits slowly decay (felt at the rim, not deep)
+    const[vr0,vt0]=ballLocalVel(b);
+    const sp=Math.hypot(vr0,vt0);
+    if(sp>1e-4){
+      const f=Math.max(0,1-CFG.drag*dT*(0.4+sp)*(b.r/7)*(b.r/7));
+      setBallLocalVel(b,vr0*f,vt0*f);
+    }
+    const phiBefore=b.phi;
+    if(!b.youngerFrozen&&b.r<1.4)b.youngerFrozen=b.t-b.tau;
+    const ev=stepBall(b,dT);
+    flipperCollide(b);bumperCollide(b);rimCollide(b);
+    // skill tracking: winding deep, inside the dashed ring's neighborhood
+    const dphi=b.phi-phiBefore;
+    if(b.r>2.9&&b.r<3.6){game.iscoPhi+=Math.abs(dphi);}
+    if(b.r>3.9)game.iscoPhi=0;
+    if(game.iscoPhi>3*TAU){
+      game.iscoPhi=-999;popup(...ballXY(b),'younger +30');
+      game.bankYounger+=30;SFX.isco();game.flash=1;
+    }
+    // slingshot: dipped deep and came back
+    if(b.minR<2.25&&b.r>4.3&&!b.whipped){
+      b.whipped=true;popup(...ballXY(b),'+8');game.bankYounger+=8;SFX.whip();game.flash=0.8;
+    }
+    // hum
+    const red=Math.sqrt(Math.max(0,1-1/b.r));
+    SFX.hum(0,red,sp);
+    for(const e of ev){
+      if(e[0]==='horizon'){loseBall();}
+      if(e[0]==='escaped'){ /* shouldn't happen with rim */ }
+    }
+  }
+  if(game.state==='lost'){
+    game.lostT+=dt;
+    if(game.lostT>1.9){
+      if(game.ballsLeft>0)spawnBall();
+      else{game.state='end';game.endT=0;}
+    }
+  }
+  if(game.state==='end'){
+    game.endT=(game.endT||0)+dt;
+    game.dim=Math.max(0.06,game.dim*Math.pow(0.25,dt));
+  }else{
+    game.dim=Math.min(1,game.dim+dt*2);
+  }
+
+  drawGL(t);
+  if(document.title==='SHEET-READY')return; // frozen contact sheet (test mode)
+  drawOverlay(t);
+  requestAnimationFrame(frame);
+}
+
+// ---------------- OVERLAY DRAW ----------------
+function drawOverlay(t){
+  octx.clearRect(0,0,viewW,viewH);
+  octx.globalCompositeOperation='lighter';
+  const b=game.ball;
+
+  // flippers (bent through the lens: draw polyline of lensed points)
+  for(const sd of['L','R']){
+    const[px,py,tx,ty]=flipperSegment(sd);
+    if(!game.flipCache)game.flipCache={L:[{},{},{},{}],R:[{},{},{},{}]};
+    const pts=[];
+    for(let i=0;i<=3;i++){
+      const u=i/3,x=px+(tx-px)*u,y=py+(ty-py)*u;
+      const s=lensProject(x,y,viewW,viewH,game.flipCache[sd][i]).p;
+      if(s)pts.push(s);
+    }
+    if(pts.length>1){
+      const pressed=game.flips[sd].pressed;
+      octx.strokeStyle=(pressed?'rgba(255,240,200,':'rgba(255,210,140,').concat(0.95*game.dim+0.05)+')';
+      octx.lineWidth=Math.max(3,viewH*0.012);octx.lineCap='round';
+      octx.shadowColor='rgba(255,180,80,0.9)';octx.shadowBlur=12;
+      octx.beginPath();octx.moveTo(pts[0][0],pts[0][1]);
+      for(const p of pts)octx.lineTo(p[0],p[1]);
+      octx.stroke();octx.shadowBlur=0;
+    }
+  }
+
+  // ball (primary + secondary image)
+  if(b&&!b.parked){
+    const[bx,by]=ballXY(b);
+    const pr=lensProject(bx,by,viewW,viewH,b.lensCache);
+    if(pr.p)game.lastBallScreen=pr.p;
+    const red=Math.sqrt(Math.max(0,1-1/b.r));
+    const heat=1-red; // 0 far, ->1 near hole
+    const col=`rgba(255,${Math.floor(235-150*heat)},${Math.floor(190-160*heat)},`;
+    const rad=Math.max(3,viewH*0.012);
+    for(const [pos,alpha] of [[pr.p,1],[pr.s,0.5]]){
+      if(!pos)continue;
+      const rr=rad*(pos===pr.s?0.7:1);
+      // dark collar so the ball reads against the bright disc, then hot core
+      octx.fillStyle=`rgba(20,8,4,${0.5*alpha})`;
+      octx.beginPath();octx.arc(pos[0],pos[1],rr*1.8,0,TAU);octx.fill();
+      octx.fillStyle=col+alpha+')';
+      octx.shadowColor=`rgba(255,200,120,${alpha})`;octx.shadowBlur=16;
+      octx.beginPath();octx.arc(pos[0],pos[1],rr,0,TAU);octx.fill();
+      octx.shadowBlur=0;
+    }
+    // trail
+    b.trail.push({x:bx,y:by,c:{}});
+    if(b.trail.length>14)b.trail.shift();
+    octx.strokeStyle='rgba(255,190,110,0.30)';octx.lineWidth=2;
+    octx.beginPath();let started=false;
+    for(const tp of b.trail){
+      const s=lensProject(tp.x,tp.y,viewW,viewH,tp.c).p;if(!s)continue;
+      if(!started){octx.moveTo(s[0],s[1]);started=true;}else octx.lineTo(s[0],s[1]);
+    }
+    octx.stroke();
+  }
+
+  // embers: lost balls hanging at the edge
+  for(const e of game.embers){
+    e.age+=0.016;
+    const tw=0.75+0.25*Math.sin(t*2.3+e.younger*7);
+    const glow=game.state==='end'?1.35:1.0;
+      const pos=e.screen||(e.screen=lensProject(e.x,e.y,viewW,viewH,e.cache).p);
+    if(!pos)continue;
+    const g=octx.createRadialGradient(pos[0],pos[1],0,pos[0],pos[1],14*glow);
+    g.addColorStop(0,`rgba(255,80,40,${0.75*tw*glow})`);
+    g.addColorStop(0.4,`rgba(200,40,15,${0.35*tw*glow})`);
+    g.addColorStop(1,'rgba(120,10,0,0)');
+    octx.fillStyle=g;
+    octx.beginPath();octx.arc(pos[0],pos[1],14*glow,0,TAU);octx.fill();
+  }
+
+  // popups
+  octx.textAlign='center';octx.font=`600 ${Math.max(13,viewH*0.02)}px ui-monospace,monospace`;
+  for(const p of game.popups){
+    if(!p.c)p.c={};
+    const s=lensProject(p.x,p.y,viewW,viewH,p.c).p;if(!s)continue;
+    octx.fillStyle=`rgba(255,230,180,${1-p.age/1.2})`;
+    octx.fillText(p.txt,s[0],s[1]-20-p.age*30);
+  }
+
+  octx.globalCompositeOperation='source-over';
+
+  // HUD
+  const fs=Math.max(12,viewH*0.017);
+  octx.font=`500 ${fs}px ui-monospace,monospace`;octx.textAlign='left';
+  octx.fillStyle='rgba(255,235,205,0.85)';
+  if(game.started&&game.state!=='attract'&&game.state!=='end'){
+    const y0=fs+8;
+    const younger=game.bankYounger+(b?b.t-b.tau:0);
+    octx.fillText('younger by '+fmtClock(Math.max(0,younger)),12,y0+fs*0.2);
+    // ball pips
+    for(let i=0;i<CFG.maxBalls;i++){
+      octx.beginPath();
+      octx.arc(14+i*16,y0+fs*1.3,4,0,TAU);
+      octx.fillStyle=i<CFG.maxBalls-game.embers.length?'rgba(255,210,140,0.9)':'rgba(255,60,30,0.75)';
+      octx.fill();
+    }
+  }
+  // clocks while playing
+  if(b&&game.state==='play'){
+    octx.textAlign='right';
+    octx.fillStyle='rgba(255,235,205,0.6)';
+    octx.fillText('you '+fmtClock(b.t),viewW-12,fs+8);
+    octx.fillText('ball '+fmtClock(b.tau),viewW-12,fs*2+12);
+  }
+  // launch hint / charge
+  if(game.state==='launch'){
+    octx.textAlign='center';
+    octx.fillStyle=`rgba(255,235,205,${0.5+0.3*Math.sin(t*3)})`;
+    octx.fillText('hold, let go',viewW/2,viewH-fs*2);
+    if(game.charging){
+      const bw=viewW*0.34,bh=6,bx=(viewW-bw)/2,by=viewH-fs*3.2;
+      octx.fillStyle='rgba(255,210,140,0.25)';octx.fillRect(bx,by,bw,bh);
+      octx.fillStyle='rgba(255,230,180,0.95)';octx.fillRect(bx,by,bw*game.charge,bh);
+    }
+  }
+  // attract
+  if(!game.started){
+    octx.textAlign='center';
+    octx.fillStyle='rgba(255,235,205,0.85)';
+    octx.font=`600 ${Math.max(15,viewH*0.024)}px ui-monospace,monospace`;
+    octx.fillText('pinball at the edge',viewW/2,viewH*0.72);
+    octx.font=`500 ${fs}px ui-monospace,monospace`;
+    octx.fillStyle=`rgba(255,235,205,${0.5+0.3*Math.sin(t*3)})`;
+    octx.fillText('tap the sides',viewW/2,viewH*0.72+fs*1.8);
+  }
+  // end: dark table, ring of embers with their clocks
+  if(game.state==='end'){
+    octx.textAlign='center';
+    octx.fillStyle='rgba(255,235,205,0.9)';
+    octx.font=`600 ${Math.max(15,viewH*0.023)}px ui-monospace,monospace`;
+    octx.fillText('younger by '+fmtClock(Math.max(0,game.bankYounger)),viewW/2,viewH*0.16);
+    octx.font=`500 ${fs}px ui-monospace,monospace`;
+    octx.fillStyle='rgba(255,200,160,0.75)';
+    game.embers.forEach((e,i)=>{
+      const pos=e.screen;
+      if(pos)octx.fillText(fmtClock(e.younger),pos[0],pos[1]+26+((i%3)-1)*15);
+    });
+    octx.fillStyle=`rgba(255,235,205,${0.4+0.3*Math.sin(t*2.5)})`;
+    octx.fillText('again',viewW/2,viewH*0.9);
+  }
+  // mute
+  octx.textAlign='right';octx.font=`${Math.max(14,viewH*0.02)}px ui-monospace,monospace`;
+  octx.fillStyle='rgba(255,235,205,0.55)';
+  octx.fillText(game.muted?'· off':'· sound',viewW-12,viewH-14);
+}
+// mute tap zone (bottom-right corner)
+ov.addEventListener('pointerdown',e=>{
+  if(e.clientX>viewW-90&&e.clientY>viewH-50){game.muted=!game.muted;e.stopImmediatePropagation();}
+},{capture:true});
+
+// ---------------- TEST HARNESS (inert unless #bot=... in the URL) ----------------
+const BOTM=(()=>{
+  const h=location.hash.match(/bot=(\w+)/); const s=location.hash.match(/speed=([\d.]+)/);
+  return {bot:h?h[1]:null, speed:s?parseFloat(s[1]):1};
+})();
+const SPEED=BOTM.bot?BOTM.speed:1;
+if(BOTM.bot){
+  const caps=[];let started=false,elapsed=0,endAt=null;
+  const fake={id:900};
+  function tap(x,y,dur){onDown(x,y,fake.id);setTimeout(()=>onUp(x,y,fake.id),dur||90);}
+  function hold(x,y){onDown(x,y,fake.id);}
+  function behave(){
+    const b=game.ball;
+    switch(BOTM.bot){
+      case 'none': break;
+      case 'jitter': if(Math.random()<0.4)tap(Math.random()*viewW,Math.random()*viewH); break;
+      case 'lazy': if(Math.random()<0.03)tap(Math.random()<0.5?viewW*0.15:viewW*0.85,viewH*0.7); break;
+      case 'left': if(Math.random()<0.25)tap(viewW*0.12,viewH*0.7); break;
+      case 'right': if(Math.random()<0.25)tap(viewW*0.88,viewH*0.7); break;
+      case 'frantic': tap(Math.random()<0.5?viewW*0.15:viewW*0.85,viewH*(0.5+Math.random()*0.4),60); break;
+      case 'hold': if(!game.flips.L.pressed)hold(viewW*0.1,viewH*0.7); if(!game.flips.R.pressed)hold(viewW*0.9,viewH*0.7); break;
+      case 'wrong': if(Math.random()<0.3)tap(viewW*(0.3+Math.random()*0.4),viewH*0.15); break;
+      case 'slow':
+        if(b&&!b.parked){
+          const[bx,by]=ballXY(b);
+          if(by<-1.2&&b.r<5.6&&b.pr<0){ if(Math.random()<0.5)tap(bx<0?viewW*0.15:viewW*0.85,viewH*0.75,300); }
+        } break;
+      case 'masher': if(Math.random()<0.55)tap(Math.random()*viewW,Math.random()*viewH,40); break;
+      case 'drifter': if(Math.random()<0.02)hold(Math.random()*viewW,Math.random()*viewH); break;
+      case 'corner': if(Math.random()<0.3)tap(viewW*(Math.random()<0.5?0.03:0.97),viewH*(Math.random()<0.5?0.03:0.97),60); break;
+      case 'bounce': { const ph=Math.floor(elapsed*2)%2; if(ph===0&&Math.random()<0.5)tap(Math.random()<0.5?viewW*0.15:viewW*0.85,viewH*0.7,70); break; }
+    }
+  }
+  function capture(tag){
+    const c=document.createElement('canvas');c.width=viewW;c.height=viewH;
+    const x=c.getContext('2d');
+    x.fillStyle='#000';x.fillRect(0,0,c.width,c.height);
+    x.drawImage(glc,0,0,c.width,c.height);
+    x.drawImage(ov,0,0,c.width,c.height);
+    c._tag=tag;caps.push(c);
+  }
+  function sheet(){
+    while(caps.length<4)capture('end');
+    octx.globalCompositeOperation='source-over';
+    octx.fillStyle='#000';octx.fillRect(0,0,viewW,viewH);
+    const w=viewW/2,h=viewH/2;
+    caps.slice(0,4).forEach((c,i)=>{
+      octx.drawImage(c,(i%2)*w,Math.floor(i/2)*h,w,h);
+      octx.fillStyle='rgba(255,255,255,0.8)';octx.font='12px monospace';
+      octx.fillText(c._tag,(i%2)*w+8,Math.floor(i/2)*h+16);
+    });
+    document.title='SHEET-READY';
+  }
+  setInterval(()=>{
+    elapsed+=0.05*SPEED;
+    if(!started){started=true;onDown(viewW/2,viewH/2,901);onUp(viewW/2,viewH/2,901);return;}
+    if(document.title==='SHEET-READY')return;
+    behave();
+    for(const tmark of [2,15,45]){
+      if(elapsed>=tmark&&!caps.some(c=>c._tag===tmark+'s'))capture(tmark+'s');
+    }
+    if(game.state==='end'){if(endAt===null)endAt=elapsed;if(elapsed>endAt+1){capture('end');sheet();}}
+    if(elapsed>78&&document.title!=='SHEET-READY'){capture('cap');sheet();}
+  },50);
+}
+
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
